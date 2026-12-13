@@ -45,6 +45,10 @@ GitHub Actions 在推送 `v*` 格式的 tag（例如 `v0.1.1`）时构建并创�
 
 在频道中 `@mention` Bot 开始任务；同一 thread 中再次 mention 会恢复该 Codex 会话。也可以在 Bot 的 Messages/DM 页面直接发消息。任务运行时可点击 Slack 原生 Stop 按钮中止 Codex。
 
+使用原生 Slack 命令 `/codex new` 创建一个新的 Slack thread 作为 Codex 会话入口；回复该 thread 发送任务，在多人频道中需要 @mention Bot。`/codex list` 和 `/codex status` 查看当前频道的已保存会话，`/codex help` 查看说明。普通消息仍会继续当前 thread 的会话。更新 `slack-app-manifest.json` 后，需要在 Slack App 设置中更新 manifest 并重新安装到 Workspace，命令才会出现。
+
+每轮开始时，Slack Agent Session 标题会使用截短后的初始 prompt；若 Codex app-server 已有 TUI 生成的 thread name，轮次结束时会同步该名称到 Slack。Slack 的普通 channel thread 根消息仍是原始用户消息，Agent Session 标题显示在 thread header 和 Agent Sessions 列表。
+
 ## 配置
 
 | 变量 | 必需 | 默认 | 说明 |

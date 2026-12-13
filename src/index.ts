@@ -123,6 +123,74 @@ async function loadThreadMap(): Promise<void> {
   }
 }
 
+async function threadDisplayTitles(threadIds: string[]): Promise<Map<string, string>> {
+  if (threadIds.length === 0) return new Map();
+  const appServer = new CodexAppServer(workdir);
+  try {
+    await appServer.initialize();
+    const result = await appServer.request("thread/list", {
+      cwd: workdir,
+      includedThreadIds: threadIds.slice(0, 100),
+      limit: Math.min(threadIds.length, 100),
+      sortKey: "updated_at",
+      sortDirection: "desc",
+    });
+    const threads = Array.isArray(result?.data) ? result.data as Array<Record<string, unknown>> : [];
+    return new Map(threads.flatMap((thread) => {
+      if (typeof thread.id !== "string") return [];
+      const candidate = typeof thread.name === "string" && thread.name.trim()
+        ? thread.name
+        : typeof thread.preview === "string" ? thread.preview : "";
+      const title = candidate.replace(/\s+/g, " ").trim().slice(0, 140);
+      return title ? [[thread.id, title] as [string, string]] : [];
+    }));
+  } finally {
+    await appServer.close();
+  }
+}
+
+function promptTitle(prompt: string): string {
+  const normalized = prompt
+    .replace(new RegExp(`<@${botUserId}>`, "g"), "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return "Codex session";
+  const firstSentence = normalized.split(/(?<=[.!?。！？])\s+/u, 1)[0] ?? normalized;
+  const title = firstSentence.length > 80 ? `${firstSentence.slice(0, 79).trimEnd()}…` : firstSentence;
+  return title.slice(0, 200);
+}
+
+async function codexThreadName(appServer: CodexAppServer, threadId: string): Promise<string | undefined> {
+  const result = await appServer.request("thread/list", {
+    cwd: workdir,
+    includedThreadIds: [threadId],
+    limit: 1,
+    sortKey: "updated_at",
+  });
+  const thread = Array.isArray(result?.data)
+    ? (result.data as Array<Record<string, unknown>>).find((candidate) => candidate.id === threadId)
+    : undefined;
+  return typeof thread?.name === "string" && thread.name.trim() ? thread.name.trim().slice(0, 200) : undefined;
+}
+
+async function renameSlackSession(channel: string, threadTs: string, title: string, requestId: string): Promise<void> {
+  try {
+    await slack.client.apiCall("agents.sessions.rename", { channel_id: channel, thread_ts: threadTs, title });
+    log("info", "slack_agent_session_renamed", { request_id: requestId, channel_id: channel, thread_ts: threadTs });
+  } catch (error) {
+    log("warn", "slack_agent_session_rename_failed", { request_id: requestId, ...safeErrorFields(error) });
+  }
+}
+
+async function threadPermalink(channel: string, threadTs: string): Promise<string | undefined> {
+  try {
+    const result = await slack.client.chat.getPermalink({ channel, message_ts: threadTs });
+    return result.permalink;
+  } catch {
+    return undefined;
+  }
+}
+
 async function saveThreadMap(): Promise<void> {
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
@@ -275,6 +343,7 @@ class SlackRunStream {
     teamId: string | undefined,
     requestId: string,
     workdir: string,
+    title: string,
   ): Promise<SlackRunStream> {
     const rootTask: TaskChunk = {
       type: "task_update",
@@ -287,7 +356,7 @@ class SlackRunStream {
       channel_id: channel,
       thread_ts: threadTs,
       status: "processing",
-      title: `Codex · ${path.basename(workdir)}`.slice(0, 200),
+      title: title.slice(0, 200),
       initiator_user_id: userId,
     });
     const response = await slack.client.chat.startStream({
@@ -827,7 +896,8 @@ async function runTurn(args: {
   let timedOut = false;
   log("info", "codex_turn_start", { request_id: requestId, channel_id: channel, thread_ts: threadTs, user_id: userId });
   try {
-    stream = await SlackRunStream.start(channel, threadTs, userId, teamId, requestId, workdir);
+    const sessionTitle = promptTitle(request);
+    stream = await SlackRunStream.start(channel, threadTs, userId, teamId, requestId, workdir, sessionTitle);
     const savedId = threadMap[key];
     const context = savedId ? "" : await threadContext(channel, threadTs, eventTs);
     const prompt = `${context}Latest request:\n${request}`;
@@ -954,6 +1024,10 @@ async function runTurn(args: {
           break;
         }
       }
+      const generatedTitle = await codexThreadName(appServer, codexThreadId);
+      if (generatedTitle && generatedTitle !== sessionTitle) {
+        await renameSlackSession(channel, threadTs, generatedTitle, requestId);
+      }
       stream.setSummary(finalResponse);
       const accountUsage = await readAccountUsage(appServer, codexThreadId);
       if (accountUsage) stream.setAccountUsage(accountUsage);
@@ -1040,6 +1114,62 @@ async function handleUserMessage(args: {
     await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "Tell me what you want Codex to do." });
     return;
   }
+  const commandMatch = request.match(/^\/(new|list|status|help)(?:\s+([\s\S]*))?$/i);
+  if (commandMatch) {
+    const command = commandMatch[1]!.toLowerCase();
+    const argument = commandMatch[2]?.trim();
+    const key = `${channel}:${threadTs}`;
+    if (command === "help") {
+      await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: [
+        "*Slack Codex commands*",
+        "`/new` — start a fresh Codex session in this Slack thread (then send a task).",
+        "`/status` — show the Codex session attached to this Slack thread.",
+        "`/list` — list saved Slack threads and their Codex sessions for the configured `CODEX_WORKDIR`.",
+        "`/help` — show this help.",
+        "You can also send a normal message to continue the current session.",
+      ].join("\n") });
+      return;
+    }
+    if (command === "new") {
+      if (argument) {
+        await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "`/new` takes no arguments. Send your task in the next message to start a fresh session." });
+        return;
+      }
+      delete threadMap[key];
+      await saveThreadMap();
+      await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "Started a fresh-session context for this Slack thread. Send a task to create the new Codex session." });
+      return;
+    }
+    if (command === "status") {
+      const sessionId = threadMap[key];
+      await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: sessionId
+        ? `This Slack thread is linked to Codex session \`${sessionId}\`.`
+        : "This Slack thread has no Codex session yet. Send a task, or use `/new` first." });
+      return;
+    }
+    if (command === "list") {
+      if (argument) {
+        await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "`/list` takes no arguments." });
+        return;
+      }
+      const sessions = Object.entries(threadMap).slice(-30).reverse();
+      const lines = await Promise.all(sessions.map(async ([sessionKey, sessionId]) => {
+        const separator = sessionKey.indexOf(":");
+        const sessionChannel = sessionKey.slice(0, separator);
+        const sessionThreadTs = sessionKey.slice(separator + 1);
+        try {
+          const permalink = await slack.client.chat.getPermalink({ channel: sessionChannel, message_ts: sessionThreadTs });
+          return `• <${permalink.permalink}|Slack thread> — \`${sessionId}\``;
+        } catch {
+          return `• ${sessionChannel} / ${sessionThreadTs} — \`${sessionId}\``;
+        }
+      }));
+      await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: lines.length
+        ? `Saved Codex sessions for \`${workdir}\` (showing up to 30):\n${lines.join("\n")}`
+        : `No saved Codex sessions for \`${workdir}\` yet.` });
+      return;
+    }
+  }
   if (smokeTest) {
     smokeDispatchSeen = true;
     log("info", "smoke_test_codex_dispatch", { ...common, request_present: true, kind });
@@ -1119,6 +1249,121 @@ slack.event("app_mention", async ({ event, body }) => {
     text: event.text,
     kind: "mention",
   });
+});
+
+slack.command("/codex", async ({ ack, command }) => {
+  const [subcommand = "help", ...rest] = command.text.trim().split(/\s+/);
+  const argument = rest.join(" ");
+  log("info", "slack_command_received", {
+    command: command.command,
+    subcommand: subcommand || "help",
+    channel_id: command.channel_id,
+    user_id: command.user_id,
+  });
+  let acknowledged = false;
+  const reply = async (text: string): Promise<void> => {
+    await ack({ response_type: "ephemeral", text });
+    acknowledged = true;
+  };
+  try {
+  const channelSessions = Object.entries(threadMap).filter(([key]) => key.startsWith(`${command.channel_id}:`));
+  if (subcommand === "help") {
+    await reply([
+      "Codex commands: `/codex new`, `/codex list`, `/codex status`, `/codex help`.",
+      "`new` creates a new Slack thread to use as a fresh session. Reply to the bot's message with a task; in shared channels, mention the bot in your reply.",
+      "Normal messages in existing Slack threads continue their attached Codex sessions.",
+    ].join("\n"));
+    return;
+  }
+  if (subcommand === "new") {
+    if (argument) {
+      await reply("Usage: `/codex new`");
+      return;
+    }
+    await reply("Creating a fresh Codex session thread…");
+    const created = await slack.client.chat.postMessage({
+      channel: command.channel_id,
+      text: `Fresh Codex session for <@${command.user_id}>. Reply in this thread with a task${command.channel_name === "directmessage" ? "." : "; in shared channels, mention the bot."}`,
+    });
+    if (created.ts) {
+      await slack.client.chat.postMessage({
+        channel: command.channel_id,
+        thread_ts: created.ts,
+        text: "This thread is ready. Send a task to start the Codex session.",
+      });
+    }
+    return;
+  }
+  if (subcommand === "status") {
+    const latest = channelSessions.at(-1);
+    if (!latest) {
+      await reply("No Codex sessions are saved for this channel yet.");
+      return;
+    }
+    await reply("Looking up the latest session…");
+    const titles = await threadDisplayTitles([latest[1]]);
+    const title = titles.get(latest[1]) ?? "Session title unavailable";
+    const threadTs = latest[0].slice(command.channel_id.length + 1);
+    const permalink = await threadPermalink(command.channel_id, threadTs);
+    await slack.client.chat.postEphemeral({
+      channel: command.channel_id,
+      user: command.user_id,
+      text: `Latest session: *${title}*\n${permalink ? `<${permalink}|Open thread>` : `Thread ${threadTs}`} · ID \`${latest[1].slice(0, 8)}\``,
+    });
+    return;
+  }
+  if (subcommand === "list") {
+    if (argument) {
+      await reply("Usage: `/codex list`");
+      return;
+    }
+    const sessions = channelSessions.slice(-20).reverse();
+    if (sessions.length === 0) {
+      await reply("No Codex sessions are saved for this channel yet.");
+      return;
+    }
+    await reply(`Looking up summaries for ${sessions.length} session(s)…`);
+    const titles = await threadDisplayTitles(sessions.map(([, id]) => id));
+    const lines = await Promise.all(sessions.map(async ([key, id]) => {
+      const threadTs = key.slice(command.channel_id.length + 1);
+      const title = titles.get(id) ?? "Session title unavailable";
+      const permalink = await threadPermalink(command.channel_id, threadTs);
+      return `• ${permalink ? `<${permalink}|${title}>` : title} · ID \`${id.slice(0, 8)}\``;
+    }));
+    await slack.client.chat.postEphemeral({
+      channel: command.channel_id,
+      user: command.user_id,
+      text: `Recent Codex sessions (up to 20):\n${lines.join("\n")}`,
+    });
+    return;
+  }
+  await reply("Unknown subcommand. Try `/codex help`.");
+  } catch (error) {
+    log("error", "slack_command_failed", {
+      command: command.command,
+      subcommand: subcommand || "help",
+      channel_id: command.channel_id,
+      user_id: command.user_id,
+      ...safeErrorFields(error),
+    });
+    if (!acknowledged) {
+      try {
+        await reply("The Codex command handler hit an error. Check the local bridge log for `slack_command_failed`.");
+      } catch (responseError) {
+        log("error", "slack_command_error_response_failed", safeErrorFields(responseError));
+      }
+    } else {
+      try {
+        await slack.client.chat.postEphemeral({
+          channel: command.channel_id,
+          user: command.user_id,
+          text: "Could not load session summaries. Check the local bridge log for `slack_command_failed`.",
+        });
+      } catch (responseError) {
+        log("error", "slack_command_error_response_failed", safeErrorFields(responseError));
+      }
+    }
+  }
 });
 
 slack.event("message", async ({ event, body }) => {
