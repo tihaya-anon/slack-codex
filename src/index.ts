@@ -23,7 +23,10 @@ const statePath = path.join(stateDir, "threads.json");
 
 const botToken = process.env.SLACK_BOT_TOKEN;
 const appToken = process.env.SLACK_APP_TOKEN;
-if (!botToken || !appToken) throw new Error("Set SLACK_BOT_TOKEN and SLACK_APP_TOKEN in .env or the environment.");
+const smokeTest = process.env.SLACK_SMOKE_TEST === "1";
+if (!smokeTest && (!botToken || !appToken)) throw new Error("Set SLACK_BOT_TOKEN and SLACK_APP_TOKEN in .env or the environment.");
+const configuredBotToken = botToken ?? "xoxb-smoke-test";
+const configuredAppToken = appToken ?? "xapp-smoke-test";
 log("info", "bridge_initializing", {
   workdir,
   log_dir: getLogDir(),
@@ -38,7 +41,7 @@ const slackClientOptions = {
   timeout: 15_000,
   retryConfig: { retries: 2, minTimeout: 500, maxTimeout: 2_000, factor: 2 },
 };
-const slackApi = new WebClient(botToken, slackClientOptions);
+const slackApi = new WebClient(configuredBotToken, slackClientOptions);
 let slack: App;
 const threadLocks = new Set<string>();
 const seenEvents = new Map<string, number>();
@@ -55,6 +58,7 @@ const pendingApprovals = new Map<string, {
 }>();
 let botUserId: string | undefined;
 let threadMap: Record<string, string> = {};
+let smokeDispatchSeen = false;
 
 type StreamChunk =
   | { type: "markdown_text"; text: string }
@@ -791,6 +795,11 @@ async function handleUserMessage(args: {
     await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "Tell me what you want Codex to do." });
     return;
   }
+  if (smokeTest) {
+    smokeDispatchSeen = true;
+    log("info", "smoke_test_codex_dispatch", { ...common, request_present: true, kind });
+    return;
+  }
   const key = `${channel}:${threadTs}`;
   if (threadLocks.has(key)) {
     log("warn", "codex_turn_rejected", { ...common, reason: "thread_busy" });
@@ -821,19 +830,24 @@ async function handleUserMessage(args: {
 
 log("info", "slack_auth_test_started");
 let auth;
-try {
-  auth = await slackApi.auth.test();
-} catch (error) {
-  log("error", "slack_auth_test_failed", safeErrorFields(error));
-  await flushLogs();
-  process.exit(1);
+if (smokeTest) {
+  auth = { user_id: process.env.SMOKE_BOT_USER_ID ?? "U_SMOKE_BOT", bot_id: "B_SMOKE_BOT" };
+  log("info", "smoke_test_mode_enabled");
+} else {
+  try {
+    auth = await slackApi.auth.test();
+  } catch (error) {
+    log("error", "slack_auth_test_failed", safeErrorFields(error));
+    await flushLogs();
+    process.exit(1);
+  }
 }
 botUserId = auth.user_id;
 slack = new App({
-  token: botToken,
+  token: configuredBotToken,
   botId: auth.bot_id,
   botUserId: auth.user_id,
-  appToken,
+  appToken: configuredAppToken,
   socketMode: true,
   logLevel: LogLevel.ERROR,
   clientOptions: slackClientOptions,
@@ -912,6 +926,34 @@ slack.action("codex_deny", async ({ ack, body, action }) => {
 });
 
 log("info", "state_load_started");
+if (smokeTest) {
+  const eventTs = "1700000000.000001";
+  const smokeUserId = allowedUsers.values().next().value ?? "U_SMOKE_USER";
+  const smokeChannelId = allowedChannels.values().next().value ?? "C_SMOKE_TEST";
+  await slack.processEvent({
+    ack: async () => undefined,
+    body: {
+      type: "event_callback",
+      team_id: "T_SMOKE_TEST",
+      api_app_id: "A_SMOKE_TEST",
+      event_id: "EvSmokeTest",
+      event_time: 1700000000,
+      event: {
+        type: "app_mention",
+        user: smokeUserId,
+        text: `<@${botUserId}> run smoke test`,
+        ts: eventTs,
+        channel: smokeChannelId,
+        event_ts: eventTs,
+      },
+    },
+  });
+  await flushLogs();
+  if (!smokeDispatchSeen) throw new Error("Smoke test failed: app_mention did not reach Codex dispatch.");
+  log("info", "smoke_test_passed", { event_type: "app_mention", dispatch_reached: true });
+  await flushLogs();
+  process.exit(0);
+}
 await loadThreadMap();
 log("info", "state_load_completed");
 await pruneOldLogs();
