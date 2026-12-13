@@ -1,11 +1,13 @@
 import { App, LogLevel } from "@slack/bolt";
+import { WebClient } from "@slack/web-api";
+import HttpsProxyAgent from "https-proxy-agent";
 import { Codex, type Thread, type ThreadItem } from "@openai/codex-sdk";
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getLogDir, log, pruneOldLogs } from "./logger.js";
+import { flushLogs, getLogDir, log, pruneOldLogs } from "./logger.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workdir = process.env.CODEX_WORKDIR ? path.resolve(root, process.env.CODEX_WORKDIR) : root;
@@ -13,15 +15,31 @@ const timeoutMs = Number(process.env.CODEX_TIMEOUT_SECONDS ?? "1800") * 1000;
 const maxMessages = Math.max(1, Math.min(Number(process.env.SLACK_MAX_THREAD_MESSAGES ?? "20"), 100));
 const allowedUsers = new Set((process.env.SLACK_ALLOWED_USER_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean));
 const allowedChannels = new Set((process.env.SLACK_ALLOWED_CHANNEL_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+const slackProxyUrl = process.env.SLACK_HTTP_PROXY
+  ?? process.env.HTTPS_PROXY ?? process.env.https_proxy
+  ?? process.env.HTTP_PROXY ?? process.env.http_proxy;
 const stateDir = path.resolve(process.env.STATE_DIR ?? path.join(root, "state"));
 const statePath = path.join(stateDir, "threads.json");
 
 const botToken = process.env.SLACK_BOT_TOKEN;
 const appToken = process.env.SLACK_APP_TOKEN;
 if (!botToken || !appToken) throw new Error("Set SLACK_BOT_TOKEN and SLACK_APP_TOKEN in .env or the environment.");
-if (allowedUsers.size === 0) throw new Error("Set SLACK_ALLOWED_USER_IDS to one or more trusted Slack member IDs.");
-
-const slack = new App({ token: botToken, appToken, socketMode: true, logLevel: LogLevel.ERROR });
+log("info", "bridge_initializing", {
+  workdir,
+  log_dir: getLogDir(),
+  user_allowlist_enabled: allowedUsers.size > 0,
+  allowed_user_count: allowedUsers.size,
+  channel_allowlist_enabled: allowedChannels.size > 0,
+  slack_proxy_enabled: Boolean(slackProxyUrl),
+});
+const slackAgent = slackProxyUrl ? HttpsProxyAgent(slackProxyUrl) : undefined;
+const slackClientOptions = {
+  ...(slackAgent ? { agent: slackAgent as unknown as import("node:http").Agent } : {}),
+  timeout: 15_000,
+  retryConfig: { retries: 2, minTimeout: 500, maxTimeout: 2_000, factor: 2 },
+};
+const slackApi = new WebClient(botToken, slackClientOptions);
+let slack: App;
 const codex = new Codex();
 const threadLocks = new Set<string>();
 const seenEvents = new Map<string, number>();
@@ -69,9 +87,19 @@ function safeErrorFields(error: unknown): { error_type: string; error_code?: str
   if (typeof error !== "object" || error === null) {
     return { error_type: typeof error };
   }
-  const candidate = error as { name?: unknown; code?: unknown; data?: { error?: unknown } };
+  const candidate = error as {
+    name?: unknown;
+    code?: unknown;
+    data?: { error?: unknown };
+    original?: { code?: unknown };
+    cause?: { code?: unknown };
+  };
   const errorCode = typeof candidate.code === "string" || typeof candidate.code === "number"
     ? String(candidate.code)
+    : typeof candidate.original?.code === "string" || typeof candidate.original?.code === "number"
+      ? String(candidate.original.code)
+      : typeof candidate.cause?.code === "string" || typeof candidate.cause?.code === "number"
+        ? String(candidate.cause.code)
     : typeof candidate.data?.error === "string" ? candidate.data.error : undefined;
   return {
     error_type: typeof candidate.name === "string" ? candidate.name : "Error",
@@ -530,7 +558,7 @@ async function handleUserMessage(args: {
   const { eventId, eventTs, channel, threadTs, userId, teamId, text, kind } = args;
   const common = { event_id: eventId, user_id: userId, channel_id: channel, thread_ts: threadTs };
   log("info", `slack_${kind}_received`, common);
-  if (!allowedUsers.has(userId)) {
+  if (allowedUsers.size > 0 && !allowedUsers.has(userId)) {
     log("warn", `slack_${kind}_rejected`, { ...common, reason: "user_not_allowlisted" });
     await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "You are not authorized to control this Codex instance." });
     return;
@@ -575,6 +603,35 @@ async function handleUserMessage(args: {
     activeRuns.delete(key);
   });
 }
+
+log("info", "slack_auth_test_started");
+let auth;
+try {
+  auth = await slackApi.auth.test();
+} catch (error) {
+  log("error", "slack_auth_test_failed", safeErrorFields(error));
+  await flushLogs();
+  process.exit(1);
+}
+botUserId = auth.user_id;
+slack = new App({
+  token: botToken,
+  botId: auth.bot_id,
+  botUserId: auth.user_id,
+  appToken,
+  socketMode: true,
+  logLevel: LogLevel.ERROR,
+  clientOptions: slackClientOptions,
+});
+log("info", "bridge_started", {
+  bot_user_id: botUserId,
+  workdir,
+  log_dir: getLogDir(),
+  node_version: process.version,
+  log_retention_days: Number(process.env.LOG_RETENTION_DAYS ?? "14"),
+  user_allowlist_enabled: allowedUsers.size > 0,
+  allowed_user_count: allowedUsers.size,
+});
 
 slack.event("app_mention", async ({ event, body }) => {
   if (!event.user) return;
@@ -625,18 +682,20 @@ slack.event("agent_session_stopped", async ({ event }) => {
   });
 });
 
+log("info", "state_load_started");
 await loadThreadMap();
+log("info", "state_load_completed");
 await pruneOldLogs();
+log("info", "log_retention_cleanup_completed");
 setInterval(() => {
   void pruneOldLogs().catch((error: unknown) => log("warn", "log_retention_cleanup_failed", safeErrorFields(error)));
 }, 24 * 60 * 60 * 1000).unref();
-const auth = await slack.client.auth.test();
-botUserId = auth.user_id;
-log("info", "bridge_started", {
-  bot_user_id: botUserId,
-  workdir,
-  log_dir: getLogDir(),
-  node_version: process.version,
-  log_retention_days: Number(process.env.LOG_RETENTION_DAYS ?? "14"),
-});
-await slack.start();
+log("info", "slack_socket_starting");
+try {
+  await slack.start();
+  log("info", "slack_socket_connected");
+} catch (error) {
+  log("error", "slack_start_failed", safeErrorFields(error));
+  await flushLogs();
+  process.exit(1);
+}

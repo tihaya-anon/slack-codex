@@ -52,6 +52,10 @@ export function log(level: LogLevel, event: string, fields: LogFields = {}): voi
     });
 }
 
+export async function flushLogs(): Promise<void> {
+  await fileQueue;
+}
+
 export async function pruneOldLogs(): Promise<void> {
   await mkdir(logDir, { recursive: true, mode: 0o700 });
   const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;

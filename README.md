@@ -33,7 +33,7 @@ npm start
 1. 在 [Slack API](https://api.slack.com/apps) 用 **Your App Manifest** 创建 App，粘贴本项目的 `slack-app-manifest.json`。
 2. 在 **Basic Information → App-Level Tokens** 创建带 `connections:write` scope 的 token，填入 `SLACK_APP_TOKEN`。
 3. 安装 App 到 Workspace，将 Bot Token 填入 `SLACK_BOT_TOKEN`。
-4. Manifest 已声明 Agent View、Socket Mode 和需要的 Bot Events。邀请 Bot 到使用频道，并设置 `.env` 中的 `SLACK_ALLOWED_USER_IDS`；可用 `SLACK_ALLOWED_CHANNEL_IDS` 限定频道。
+4. Manifest 已声明 Agent View、Socket Mode 和需要的 Bot Events。邀请 Bot 到使用频道；可用 `SLACK_ALLOWED_USER_IDS` 限定用户，并可用 `SLACK_ALLOWED_CHANNEL_IDS` 限定频道。
 
 如果是更新已有 App，保存 manifest 后重新安装到 Workspace，以应用新增的 Bot scopes。
 
@@ -45,7 +45,8 @@ npm start
 | --- | --- | --- | --- |
 | `SLACK_BOT_TOKEN` | 是 | — | Slack Bot Token |
 | `SLACK_APP_TOKEN` | 是 | — | Socket Mode App-Level Token |
-| `SLACK_ALLOWED_USER_IDS` | 是 | — | 可运行 Codex 的 Slack 用户 ID，逗号分隔 |
+| `SLACK_ALLOWED_USER_IDS` | 否 | 空（允许所有用户） | 可运行 Codex 的 Slack 用户 ID 白名单，逗号分隔；留空或不设置时不限制用户 |
+| `SLACK_HTTP_PROXY` | 否 | `HTTPS_PROXY` / `HTTP_PROXY` | Slack API 和 Socket Mode 使用的 HTTP(S) 代理；bridge 显式将该代理交给 Slack SDK |
 | `SLACK_ALLOWED_CHANNEL_IDS` | 否 | 任意可访问频道 | Slack Channel ID 白名单（包括需要启用的 DM conversation ID），逗号分隔 |
 | `CODEX_WORKDIR` | 否 | 项目根目录 | Codex 工作目录 |
 | `CODEX_TIMEOUT_SECONDS` | 否 | `1800` | 单轮最大运行秒数 |
@@ -54,7 +55,7 @@ npm start
 | `LOG_DIR` | 否 | `./logs` | 结构化 JSONL 日志目录 |
 | `LOG_RETENTION_DAYS` | 否 | `14` | 日志保留天数 |
 
-不要把 `.env` 或 `state/` 提交到 Git。Bot token 可发 Slack 消息，授权用户可以让本机 Codex 在 `CODEX_WORKDIR` 中读写和执行操作；只把可信用户加入 allowlist。
+不要把 `.env` 或 `state/` 提交到 Git。Bot token 可发 Slack 消息；允许的 Slack 用户可以让本机 Codex 在 `CODEX_WORKDIR` 中读写和执行操作。`SLACK_ALLOWED_USER_IDS` 留空时，任何能向 Bot 发消息的用户都可触发 Codex，请仅在排查或可信工作区中这样配置。
 
 ## 日志和隐私
 
