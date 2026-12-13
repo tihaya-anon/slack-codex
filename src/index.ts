@@ -21,6 +21,7 @@ const slackProxyUrl = process.env.SLACK_HTTP_PROXY
   ?? process.env.HTTP_PROXY ?? process.env.http_proxy;
 const stateDir = path.resolve(process.env.STATE_DIR ?? path.join(root, "state"));
 const statePath = path.join(stateDir, "threads.json");
+const titleStatePath = path.join(stateDir, "thread-titles.json");
 const slackBridgeInstructions = (await readFile(path.join(root, ".codex/slack-bridge-instructions.md"), "utf8")).trim();
 const slackTurnContext = [
   "Trusted bridge metadata: this turn was delivered from Slack to a local Codex app-server session.",
@@ -66,6 +67,7 @@ const pendingApprovals = new Map<string, {
 }>();
 let botUserId: string | undefined;
 let threadMap: Record<string, string> = {};
+let threadTitles: Record<string, string> = {};
 let smokeDispatchSeen = false;
 
 type StreamChunk =
@@ -121,32 +123,18 @@ async function loadThreadMap(): Promise<void> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  try {
+    threadTitles = JSON.parse(await readFile(titleStatePath, "utf8")) as Record<string, string>;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
-async function threadDisplayTitles(threadIds: string[]): Promise<Map<string, string>> {
-  if (threadIds.length === 0) return new Map();
-  const appServer = new CodexAppServer(workdir);
-  try {
-    await appServer.initialize();
-    const result = await appServer.request("thread/list", {
-      cwd: workdir,
-      includedThreadIds: threadIds.slice(0, 100),
-      limit: Math.min(threadIds.length, 100),
-      sortKey: "updated_at",
-      sortDirection: "desc",
-    });
-    const threads = Array.isArray(result?.data) ? result.data as Array<Record<string, unknown>> : [];
-    return new Map(threads.flatMap((thread) => {
-      if (typeof thread.id !== "string") return [];
-      const candidate = typeof thread.name === "string" && thread.name.trim()
-        ? thread.name
-        : typeof thread.preview === "string" ? thread.preview : "";
-      const title = candidate.replace(/\s+/g, " ").trim().slice(0, 140);
-      return title ? [[thread.id, title] as [string, string]] : [];
-    }));
-  } finally {
-    await appServer.close();
-  }
+async function saveThreadTitles(): Promise<void> {
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  const tempPath = `${titleStatePath}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tempPath, JSON.stringify(threadTitles, null, 2), { mode: 0o600 });
+  await rename(tempPath, titleStatePath);
 }
 
 function promptTitle(prompt: string): string {
@@ -173,21 +161,44 @@ async function codexThreadName(appServer: CodexAppServer, threadId: string): Pro
   return typeof thread?.name === "string" && thread.name.trim() ? thread.name.trim().slice(0, 200) : undefined;
 }
 
+async function hydrateSavedThreadTitles(): Promise<void> {
+  const missing = Object.entries(threadMap).filter(([key]) => !threadTitles[key]);
+  const ids = [...new Set(missing.map(([, id]) => id))].slice(0, 100);
+  if (ids.length === 0) return;
+  const appServer = new CodexAppServer(workdir);
+  try {
+    await appServer.initialize();
+    const result = await appServer.request("thread/list", {
+      cwd: workdir,
+      includedThreadIds: ids,
+      limit: ids.length,
+      sortKey: "updated_at",
+      sortDirection: "desc",
+    });
+    const threads = Array.isArray(result?.data) ? result.data as Array<Record<string, unknown>> : [];
+    const titles = new Map(threads.flatMap((thread) => {
+      if (typeof thread.id !== "string") return [];
+      const name = typeof thread.name === "string" && thread.name.trim() ? thread.name : thread.preview;
+      const title = typeof name === "string" ? name.replace(/\s+/g, " ").trim().slice(0, 140) : "";
+      return title ? [[thread.id, title] as [string, string]] : [];
+    }));
+    for (const [key, id] of missing) {
+      const title = titles.get(id);
+      if (title) threadTitles[key] = title;
+    }
+    await saveThreadTitles();
+    log("info", "saved_thread_titles_hydrated", { mapped_session_count: missing.length, title_count: titles.size });
+  } finally {
+    await appServer.close();
+  }
+}
+
 async function renameSlackSession(channel: string, threadTs: string, title: string, requestId: string): Promise<void> {
   try {
     await slack.client.apiCall("agents.sessions.rename", { channel_id: channel, thread_ts: threadTs, title });
     log("info", "slack_agent_session_renamed", { request_id: requestId, channel_id: channel, thread_ts: threadTs });
   } catch (error) {
     log("warn", "slack_agent_session_rename_failed", { request_id: requestId, ...safeErrorFields(error) });
-  }
-}
-
-async function threadPermalink(channel: string, threadTs: string): Promise<string | undefined> {
-  try {
-    const result = await slack.client.chat.getPermalink({ channel, message_ts: threadTs });
-    return result.permalink;
-  } catch {
-    return undefined;
   }
 }
 
@@ -899,6 +910,10 @@ async function runTurn(args: {
     const sessionTitle = promptTitle(request);
     stream = await SlackRunStream.start(channel, threadTs, userId, teamId, requestId, workdir, sessionTitle);
     const savedId = threadMap[key];
+    if (!savedId || !threadTitles[key]) {
+      threadTitles[key] = sessionTitle;
+      await saveThreadTitles();
+    }
     const context = savedId ? "" : await threadContext(channel, threadTs, eventTs);
     const prompt = `${context}Latest request:\n${request}`;
     appServer = new CodexAppServer(workdir);
@@ -1026,6 +1041,8 @@ async function runTurn(args: {
       }
       const generatedTitle = await codexThreadName(appServer, codexThreadId);
       if (generatedTitle && generatedTitle !== sessionTitle) {
+        threadTitles[key] = generatedTitle;
+        await saveThreadTitles();
         await renameSlackSession(channel, threadTs, generatedTitle, requestId);
       }
       stream.setSummary(finalResponse);
@@ -1300,16 +1317,9 @@ slack.command("/codex", async ({ ack, command }) => {
       await reply("No Codex sessions are saved for this channel yet.");
       return;
     }
-    await reply("Looking up the latest session…");
-    const titles = await threadDisplayTitles([latest[1]]);
-    const title = titles.get(latest[1]) ?? "Session title unavailable";
+    const title = threadTitles[latest[0]] ?? `Session ${latest[1].slice(0, 8)}`;
     const threadTs = latest[0].slice(command.channel_id.length + 1);
-    const permalink = await threadPermalink(command.channel_id, threadTs);
-    await slack.client.chat.postEphemeral({
-      channel: command.channel_id,
-      user: command.user_id,
-      text: `Latest session: *${title}*\n${permalink ? `<${permalink}|Open thread>` : `Thread ${threadTs}`} · ID \`${latest[1].slice(0, 8)}\``,
-    });
+    await reply(`Latest session: *${title}*\nThread ${threadTs} · ID \`${latest[1].slice(0, 8)}\``);
     return;
   }
   if (subcommand === "list") {
@@ -1322,19 +1332,12 @@ slack.command("/codex", async ({ ack, command }) => {
       await reply("No Codex sessions are saved for this channel yet.");
       return;
     }
-    await reply(`Looking up summaries for ${sessions.length} session(s)…`);
-    const titles = await threadDisplayTitles(sessions.map(([, id]) => id));
-    const lines = await Promise.all(sessions.map(async ([key, id]) => {
+    const lines = sessions.map(([key, id]) => {
       const threadTs = key.slice(command.channel_id.length + 1);
-      const title = titles.get(id) ?? "Session title unavailable";
-      const permalink = await threadPermalink(command.channel_id, threadTs);
-      return `• ${permalink ? `<${permalink}|${title}>` : title} · ID \`${id.slice(0, 8)}\``;
-    }));
-    await slack.client.chat.postEphemeral({
-      channel: command.channel_id,
-      user: command.user_id,
-      text: `Recent Codex sessions (up to 20):\n${lines.join("\n")}`,
+      const title = threadTitles[key] ?? `Session ${id.slice(0, 8)}`;
+      return `• *${title}* · thread ${threadTs} · ID \`${id.slice(0, 8)}\``;
     });
+    await reply(`Recent Codex sessions (up to 20):\n${lines.join("\n")}`);
     return;
   }
   await reply("Unknown subcommand. Try `/codex help`.");
@@ -1349,16 +1352,6 @@ slack.command("/codex", async ({ ack, command }) => {
     if (!acknowledged) {
       try {
         await reply("The Codex command handler hit an error. Check the local bridge log for `slack_command_failed`.");
-      } catch (responseError) {
-        log("error", "slack_command_error_response_failed", safeErrorFields(responseError));
-      }
-    } else {
-      try {
-        await slack.client.chat.postEphemeral({
-          channel: command.channel_id,
-          user: command.user_id,
-          text: "Could not load session summaries. Check the local bridge log for `slack_command_failed`.",
-        });
       } catch (responseError) {
         log("error", "slack_command_error_response_failed", safeErrorFields(responseError));
       }
@@ -1461,6 +1454,9 @@ if (smokeTest) {
 }
 await loadThreadMap();
 log("info", "state_load_completed");
+void hydrateSavedThreadTitles().catch((error: unknown) => {
+  log("warn", "saved_thread_titles_hydration_failed", safeErrorFields(error));
+});
 await pruneOldLogs();
 log("info", "log_retention_cleanup_completed");
 setInterval(() => {
