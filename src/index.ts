@@ -1,9 +1,11 @@
 import { App, LogLevel } from "@slack/bolt";
-import { Codex, type Thread } from "@openai/codex-sdk";
+import { Codex, type Thread, type ThreadItem } from "@openai/codex-sdk";
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getLogDir, log, pruneOldLogs } from "./logger.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workdir = process.env.CODEX_WORKDIR ? path.resolve(root, process.env.CODEX_WORKDIR) : root;
@@ -19,12 +21,26 @@ const appToken = process.env.SLACK_APP_TOKEN;
 if (!botToken || !appToken) throw new Error("Set SLACK_BOT_TOKEN and SLACK_APP_TOKEN in .env or the environment.");
 if (allowedUsers.size === 0) throw new Error("Set SLACK_ALLOWED_USER_IDS to one or more trusted Slack member IDs.");
 
-const slack = new App({ token: botToken, appToken, socketMode: true, logLevel: LogLevel.INFO });
+const slack = new App({ token: botToken, appToken, socketMode: true, logLevel: LogLevel.ERROR });
 const codex = new Codex();
 const threadLocks = new Set<string>();
 const seenEvents = new Map<string, number>();
+const activeRuns = new Map<string, { requestId: string; controller: AbortController }>();
 let botUserId: string | undefined;
 let threadMap: Record<string, string> = {};
+
+type StreamChunk =
+  | { type: "markdown_text"; text: string }
+  | {
+      type: "task_update";
+      id: string;
+      title: string;
+      status: "in_progress" | "complete" | "error";
+      details?: string;
+      output?: string;
+    };
+
+type TaskChunk = Extract<StreamChunk, { type: "task_update" }>;
 
 async function loadThreadMap(): Promise<void> {
   try {
@@ -49,107 +65,578 @@ function claimEvent(id: string): boolean {
   return true;
 }
 
-function splitSlackMessage(text: string): string[] {
-  const chunks: string[] = [];
-  while (text.length > 0) {
-    let end = Math.min(text.length, 3800);
-    if (end < text.length) {
-      const newline = text.lastIndexOf("\n", end);
-      if (newline > 0) end = newline;
-    }
-    chunks.push(text.slice(0, end));
-    text = text.slice(end).replace(/^\n+/, "");
+function safeErrorFields(error: unknown): { error_type: string; error_code?: string } {
+  if (typeof error !== "object" || error === null) {
+    return { error_type: typeof error };
   }
-  return chunks;
+  const candidate = error as { name?: unknown; code?: unknown; data?: { error?: unknown } };
+  const errorCode = typeof candidate.code === "string" || typeof candidate.code === "number"
+    ? String(candidate.code)
+    : typeof candidate.data?.error === "string" ? candidate.data.error : undefined;
+  return {
+    error_type: typeof candidate.name === "string" ? candidate.name : "Error",
+    error_code: errorCode,
+  };
 }
 
-async function postLong(channel: string, threadTs: string, text: string): Promise<void> {
-  for (const chunk of splitSlackMessage(text || "Codex finished without a text response.")) {
-    await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: chunk });
+function claimTaskStatus(status: string): TaskChunk["status"] {
+  if (status === "failed" || status === "error") return "error";
+  if (status === "completed" || status === "complete") return "complete";
+  return "in_progress";
+}
+
+function taskFromItem(item: ThreadItem, requestId: string): TaskChunk | undefined {
+  const id = `${requestId}:${item.id}`;
+  switch (item.type) {
+    case "command_execution": {
+      const shortCommand = item.command.replace(/\s+/g, " ").slice(0, 150);
+      return {
+        type: "task_update",
+        id,
+        title: `Command: ${shortCommand}`,
+        status: claimTaskStatus(item.status),
+        details: item.command.slice(0, 2500),
+        output: item.aggregated_output?.slice(-1500),
+      };
+    }
+    case "file_change": {
+      const details = item.changes.map((change) => `${change.kind}: ${change.path}`).join("\n").slice(0, 2500);
+      return {
+        type: "task_update",
+        id,
+        title: `File changes (${item.changes.length})`,
+        status: claimTaskStatus(item.status),
+        details,
+      };
+    }
+    case "mcp_tool_call":
+      return {
+        type: "task_update",
+        id,
+        title: `Tool: ${item.server}/${item.tool}`,
+        status: claimTaskStatus(item.status),
+        details: item.error?.message?.slice(0, 1000),
+      };
+    case "web_search":
+      return { type: "task_update", id, title: "Web search", status: "complete", details: item.query.slice(0, 1500) };
+    case "todo_list":
+      return {
+        type: "task_update",
+        id,
+        title: "Plan",
+        status: item.items.every((todo) => todo.completed) ? "complete" : "in_progress",
+        details: item.items.map((todo) => `${todo.completed ? "✓" : "○"} ${todo.text}`).join("\n").slice(0, 2500),
+      };
+    case "error":
+      return { type: "task_update", id, title: "Codex reported an error", status: "error" };
+    default:
+      return undefined;
+  }
+}
+
+class SlackRunStream {
+  private ts: string;
+  private openedAt = Date.now();
+  private readonly taskUpdates = new Map<string, TaskChunk>();
+  private readonly pending: StreamChunk[] = [];
+  private readonly pendingTaskIndexes = new Map<string, number>();
+  private flushing = false;
+  private flushPromise: Promise<void> | undefined;
+  private rotating: Promise<void> | undefined;
+  private timer: NodeJS.Timeout;
+  private markdownChars = 0;
+  private totalMarkdownChars = 0;
+  private streamFailed = false;
+  private closed = false;
+  private toolTaskCount = 0;
+  private extraTaskCount = 0;
+  private readonly overflowTaskIds = new Set<string>();
+
+  private constructor(
+    private readonly channel: string,
+    private readonly threadTs: string,
+    private readonly userId: string,
+    private readonly teamId: string | undefined,
+    private readonly requestId: string,
+    ts: string,
+  ) {
+    this.ts = ts;
+    this.timer = setInterval(() => {
+      if (!this.closed && Date.now() - this.openedAt > 7 * 60 * 1000) {
+        void this.rotate().catch((error: unknown) => this.failStream(error, "stream_rotation_failed"));
+      }
+    }, 15_000);
+  }
+
+  static async start(
+    channel: string,
+    threadTs: string,
+    userId: string,
+    teamId: string | undefined,
+    requestId: string,
+    workdir: string,
+  ): Promise<SlackRunStream> {
+    const rootTask: TaskChunk = {
+      type: "task_update",
+      id: `${requestId}:turn`,
+      title: `Codex · ${path.basename(workdir)}`,
+      status: "in_progress",
+      details: "Starting Codex…",
+    };
+    await slack.client.apiCall("agents.sessions.setStatus", {
+      channel_id: channel,
+      thread_ts: threadTs,
+      status: "processing",
+      title: `Codex · ${path.basename(workdir)}`.slice(0, 200),
+      initiator_user_id: userId,
+    });
+    const response = await slack.client.chat.startStream({
+      channel,
+      thread_ts: threadTs,
+      recipient_user_id: userId,
+      ...(teamId ? { recipient_team_id: teamId } : {}),
+      task_display_mode: "timeline",
+      chunks: [rootTask],
+    });
+    if (!response.ts) throw new Error("Slack did not return a stream timestamp");
+    const stream = new SlackRunStream(channel, threadTs, userId, teamId, requestId, response.ts);
+    stream.taskUpdates.set(rootTask.id, rootTask);
+    log("info", "slack_stream_started", { request_id: requestId, channel_id: channel, thread_ts: threadTs });
+    return stream;
+  }
+
+  task(item: ThreadItem, eventType: "item.started" | "item.updated" | "item.completed"): void {
+    const task = taskFromItem(item, this.requestId);
+    if (!task) return;
+    const exists = this.taskUpdates.has(task.id);
+    log("debug", "codex_item_event", {
+      request_id: this.requestId,
+      item_type: item.type,
+      item_event: eventType,
+      item_status: task.status,
+      ...(item.type === "file_change" ? { change_count: item.changes.length } : {}),
+      ...(item.type === "mcp_tool_call" ? { mcp_server: item.server, mcp_tool: item.tool } : {}),
+      ...(item.type === "command_execution" ? { exit_code: item.exit_code } : {}),
+    });
+    if (!exists && this.toolTaskCount >= 45) {
+      if (!this.overflowTaskIds.has(task.id)) {
+        this.overflowTaskIds.add(task.id);
+        this.extraTaskCount += 1;
+      }
+      const overflow: TaskChunk = {
+        type: "task_update",
+        id: `${this.requestId}:more-tools`,
+        title: "More tool activity",
+        status: task.status === "error" ? "error" : task.status === "complete" ? "complete" : "in_progress",
+        details: `${this.extraTaskCount} additional tool action(s). Latest: ${task.title}`,
+      };
+      this.enqueueTask(overflow);
+      return;
+    }
+    if (!exists) this.toolTaskCount += 1;
+    this.enqueueTask(task);
+  }
+
+  async markdown(text: string): Promise<void> {
+    if (!text || this.closed || this.streamFailed) return;
+    try {
+      await this.enqueueMarkdown(text);
+    } catch (error) {
+      this.failStream(error, "stream_markdown_failed");
+    }
+  }
+
+  async finish(status: "complete" | "error", fallbackOrErrorMarkdown?: string): Promise<void> {
+    if (this.closed) return;
+    const rootId = `${this.requestId}:turn`;
+    const rootTask = this.taskUpdates.get(rootId);
+    if (rootTask) {
+      this.enqueueTask({
+        ...rootTask,
+        status,
+        details: status === "complete" ? "Codex finished." : "Codex stopped with an error.",
+      });
+    }
+    if (status === "error" && fallbackOrErrorMarkdown && !this.streamFailed) {
+      await this.enqueueMarkdown(fallbackOrErrorMarkdown);
+    } else if (status === "complete" && this.totalMarkdownChars === 0 && fallbackOrErrorMarkdown && !this.streamFailed) {
+      await this.enqueueMarkdown(fallbackOrErrorMarkdown);
+    }
+    while (this.pending.length > 0 && !this.streamFailed) await this.flush();
+    this.closed = true;
+    clearInterval(this.timer);
+    if (!this.streamFailed) {
+      try {
+        await slack.client.apiCall("chat.stopStream", { channel: this.channel, ts: this.ts, session_status: "active" });
+      } catch (error) {
+        this.failStream(error, "slack_stream_stop_failed");
+      }
+    } else {
+      try {
+        await slack.client.apiCall("agents.sessions.setStatus", {
+          channel_id: this.channel,
+          thread_ts: this.threadTs,
+          status: "active",
+        });
+      } catch (error) {
+        this.failStream(error, "agent_session_recovery_failed");
+      }
+    }
+    log("info", "slack_stream_stopped", {
+      request_id: this.requestId,
+      channel_id: this.channel,
+      thread_ts: this.threadTs,
+      status,
+      markdown_chars: this.markdownChars,
+      tool_task_count: this.toolTaskCount + this.extraTaskCount,
+    });
+    if (this.streamFailed && fallbackOrErrorMarkdown) {
+      await slack.client.chat.postMessage({
+        channel: this.channel,
+        thread_ts: this.threadTs,
+        markdown_text: fallbackOrErrorMarkdown,
+      });
+    }
+  }
+
+  private enqueueTask(task: TaskChunk): void {
+    this.taskUpdates.set(task.id, task);
+    const previousIndex = this.pendingTaskIndexes.get(task.id);
+    if (previousIndex !== undefined) {
+      this.pending[previousIndex] = task;
+      return;
+    }
+    this.pendingTaskIndexes.set(task.id, this.pending.length);
+    this.pending.push(task);
+    this.scheduleFlush();
+  }
+
+  private async enqueueMarkdown(text: string): Promise<void> {
+    const pieces: string[] = [];
+    for (let offset = 0; offset < text.length; offset += 9000) pieces.push(text.slice(offset, offset + 9000));
+    for (const piece of pieces) {
+      if (this.markdownChars + piece.length > 11_000) await this.rotate(true);
+      this.markdownChars += piece.length;
+      this.totalMarkdownChars += piece.length;
+      const last = this.pending[this.pending.length - 1];
+      if (last?.type === "markdown_text") last.text += piece;
+      else this.pending.push({ type: "markdown_text", text: piece });
+      this.scheduleFlush();
+    }
+  }
+
+  private scheduleFlush(): void {
+    if (!this.closed) setTimeout(() => void this.flush(), 700).unref();
+  }
+
+  private flush(): Promise<void> {
+    if (this.flushing) return this.flushPromise ?? Promise.resolve();
+    if (this.pending.length === 0 || this.streamFailed || this.closed) return Promise.resolve();
+    this.flushing = true;
+    const chunks = this.pending.splice(0);
+    this.pendingTaskIndexes.clear();
+    this.flushPromise = (async () => {
+      try {
+        await slack.client.chat.appendStream({ channel: this.channel, ts: this.ts, chunks });
+      } catch (error) {
+        this.failStream(error, "slack_stream_append_failed");
+      } finally {
+        this.flushing = false;
+        this.flushPromise = undefined;
+        if (this.pending.length > 0 && !this.streamFailed) this.scheduleFlush();
+      }
+    })();
+    return this.flushPromise;
+  }
+
+  private rotate(force = false): Promise<void> {
+    if (this.rotating) {
+      const existing = this.rotating;
+      return existing.then(() => force ? this.rotate(true) : undefined);
+    }
+    this.rotating = this.rotateOnce(force).finally(() => { this.rotating = undefined; });
+    return this.rotating;
+  }
+
+  private async rotateOnce(force: boolean): Promise<void> {
+    if (this.closed || this.streamFailed || (!force && Date.now() - this.openedAt < 7 * 60 * 1000)) return;
+    while (this.pending.length > 0 && !this.streamFailed) await this.flush();
+    try {
+      await slack.client.apiCall("chat.stopStream", { channel: this.channel, ts: this.ts, session_status: "processing" });
+      const rootId = `${this.requestId}:turn`;
+      const activeTasks = [...this.taskUpdates.values()].filter((task) => task.status === "in_progress");
+      const response = await slack.client.chat.startStream({
+        channel: this.channel,
+        thread_ts: this.threadTs,
+        recipient_user_id: this.userId,
+        ...(this.teamId ? { recipient_team_id: this.teamId } : {}),
+        task_display_mode: "timeline",
+        chunks: [
+          { type: "markdown_text", text: "Codex is continuing in a new stream segment.\n\n" },
+          ...(activeTasks.length > 0 ? activeTasks : this.taskUpdates.get(rootId) ? [this.taskUpdates.get(rootId)!] : []),
+        ],
+      });
+      if (!response.ts) throw new Error("Slack did not return a stream timestamp");
+      this.ts = response.ts;
+      this.openedAt = Date.now();
+      this.markdownChars = 0;
+      log("info", "slack_stream_rotated", { request_id: this.requestId, channel_id: this.channel, thread_ts: this.threadTs });
+    } catch (error) {
+      this.failStream(error, "slack_stream_rotation_failed");
+    }
+  }
+
+  private failStream(error: unknown, event: string): void {
+    this.streamFailed = true;
+    log("error", event, {
+      request_id: this.requestId,
+      channel_id: this.channel,
+      thread_ts: this.threadTs,
+      ...safeErrorFields(error),
+    });
   }
 }
 
 async function threadContext(channel: string, threadTs: string, currentTs: string): Promise<string> {
   const result = await slack.client.conversations.replies({ channel, ts: threadTs, limit: 1000 });
   const transcript = (result.messages ?? [])
+    .filter((message) => message.ts && message.ts < currentTs && message.text?.trim())
     .slice(-maxMessages)
-    .filter((message) => message.ts !== currentTs && message.text?.trim())
     .map((message) => `${message.user === botUserId ? "ASSISTANT" : "USER"}: ${message.text!.trim()}`)
     .join("\n");
   return transcript ? `Slack thread context (oldest first):\n${transcript}\n\n` : "";
 }
 
-async function runTurn(key: string, channel: string, threadTs: string, currentTs: string, request: string): Promise<void> {
-  const savedId = threadMap[key];
-  const context = savedId ? "" : await threadContext(channel, threadTs, currentTs);
-  const prompt = `${context}Latest request:\n${request}`;
-  const thread: Thread = savedId
-    ? codex.resumeThread(savedId, { workingDirectory: workdir, skipGitRepoCheck: true, sandboxMode: "workspace-write" })
-    : codex.startThread({ workingDirectory: workdir, skipGitRepoCheck: true, sandboxMode: "workspace-write" });
-
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), timeoutMs);
+async function runTurn(args: {
+  key: string;
+  channel: string;
+  threadTs: string;
+  eventTs: string;
+  userId: string;
+  teamId?: string;
+  requestId: string;
+  request: string;
+  controller: AbortController;
+}): Promise<void> {
+  const startedAt = Date.now();
+  const { key, channel, threadTs, eventTs, userId, teamId, requestId, request, controller } = args;
+  let stream: SlackRunStream | undefined;
+  let timedOut = false;
+  log("info", "codex_turn_start", { request_id: requestId, channel_id: channel, thread_ts: threadTs, user_id: userId });
   try {
-    let latestMessage = "";
-    const { events } = await thread.runStreamed(prompt, { signal: abort.signal });
-    for await (const event of events) {
-      if (event.type === "thread.started") {
-        threadMap[key] = event.thread_id;
-        await saveThreadMap();
-      } else if (event.type === "item.completed" && event.item.type === "agent_message") {
-        latestMessage = event.item.text;
-      } else if (event.type === "turn.failed") {
-        throw new Error(event.error.message);
+    stream = await SlackRunStream.start(channel, threadTs, userId, teamId, requestId, workdir);
+    const savedId = threadMap[key];
+    const context = savedId ? "" : await threadContext(channel, threadTs, eventTs);
+    const prompt = `${context}Latest request:\n${request}`;
+    const thread: Thread = savedId
+      ? codex.resumeThread(savedId, { workingDirectory: workdir, skipGitRepoCheck: true, sandboxMode: "workspace-write" })
+      : codex.startThread({ workingDirectory: workdir, skipGitRepoCheck: true, sandboxMode: "workspace-write" });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    try {
+      let finalResponse = "";
+      const streamedText = new Map<string, string>();
+      const { events } = await thread.runStreamed(prompt, { signal: controller.signal });
+      for await (const event of events) {
+        if (event.type === "thread.started") {
+          threadMap[key] = event.thread_id;
+          await saveThreadMap();
+          log("info", "codex_thread_started", { request_id: requestId, codex_thread_id: event.thread_id });
+        } else if (event.type === "turn.started") {
+          log("debug", "codex_turn_started", { request_id: requestId });
+        } else if (event.type === "item.started" || event.type === "item.updated" || event.type === "item.completed") {
+          const item = event.item;
+          stream.task(item, event.type);
+          if (item.type === "agent_message") {
+            const previous = streamedText.get(item.id) ?? "";
+            if (item.text.startsWith(previous)) {
+              await stream.markdown(item.text.slice(previous.length));
+            } else if (previous.length === 0) {
+              await stream.markdown(item.text);
+            }
+            streamedText.set(item.id, item.text);
+            if (event.type === "item.completed") finalResponse = item.text;
+          }
+        } else if (event.type === "turn.completed") {
+          log("info", "codex_turn_completed", {
+            request_id: requestId,
+            elapsed_ms: Date.now() - startedAt,
+            input_tokens: event.usage.input_tokens,
+            cached_input_tokens: event.usage.cached_input_tokens,
+            output_tokens: event.usage.output_tokens,
+          });
+        } else if (event.type === "turn.failed") {
+          const failure = new Error("Codex turn failed");
+          (failure as Error & { code?: string }).code = "codex_turn_failed";
+          throw failure;
+        } else if (event.type === "error") {
+          log("error", "codex_stream_error", { request_id: requestId, error_code: "codex_stream_error" });
+          const failure = new Error("Codex stream error");
+          (failure as Error & { code?: string }).code = "codex_stream_error";
+          throw failure;
+        }
       }
+      // The streaming item normally contains all of the final answer; this is a fallback for SDKs
+      // that only emit the final agent_message as an item.completed event.
+      await stream.finish("complete", finalResponse);
+      log("info", "codex_turn_end", { request_id: requestId, elapsed_ms: Date.now() - startedAt, status: "complete" });
+    } finally {
+      clearTimeout(timer);
     }
-    await postLong(channel, threadTs, latestMessage || "Codex finished without a text response.");
-  } finally {
-    clearTimeout(timer);
+  } catch (error) {
+    log("error", "codex_turn_end", {
+      request_id: requestId,
+      elapsed_ms: Date.now() - startedAt,
+      status: "error",
+      ...safeErrorFields(error),
+    });
+    const cancelled = controller.signal.aborted && !timedOut;
+    const failureCode = timedOut ? "timeout" : cancelled ? "cancelled" : safeErrorFields(error).error_code ?? "codex_error";
+    const failureText = timedOut ? "Codex reached its time limit." : cancelled ? "Codex was stopped." : "Codex stopped with an error.";
+    if (stream) {
+      await stream.finish("error", `${failureText} \`code: ${failureCode}\` · request \`${requestId}\``);
+    } else {
+      try {
+        await slack.client.apiCall("agents.sessions.setStatus", {
+          channel_id: channel,
+          thread_ts: threadTs,
+          status: "active",
+        });
+      } catch (statusError) {
+        log("warn", "agent_session_recovery_failed", { request_id: requestId, ...safeErrorFields(statusError) });
+      }
+      await slack.client.chat.postMessage({
+        channel,
+        thread_ts: threadTs,
+        markdown_text: `${failureText} \`code: ${failureCode}\` · request \`${requestId}\``,
+      });
+    }
   }
 }
 
-slack.event("app_mention", async ({ event, body, say, client, logger }) => {
-  const threadTs = event.thread_ts ?? event.ts;
-  const userId = "user" in event ? event.user : undefined;
-  const channel = "channel" in event ? event.channel : undefined;
-  const text = "text" in event ? event.text : "";
-  if (!channel || !threadTs || !userId) return;
+async function handleUserMessage(args: {
+  eventId: string;
+  eventTs: string;
+  channel: string;
+  threadTs: string;
+  userId: string;
+  teamId?: string;
+  text: string;
+  kind: "mention" | "direct_message";
+}): Promise<void> {
+  const { eventId, eventTs, channel, threadTs, userId, teamId, text, kind } = args;
+  const common = { event_id: eventId, user_id: userId, channel_id: channel, thread_ts: threadTs };
+  log("info", `slack_${kind}_received`, common);
   if (!allowedUsers.has(userId)) {
-    await say({ channel, thread_ts: threadTs, text: "You are not authorized to control this Codex instance." });
+    log("warn", `slack_${kind}_rejected`, { ...common, reason: "user_not_allowlisted" });
+    await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "You are not authorized to control this Codex instance." });
     return;
   }
-  if (allowedChannels.size > 0 && !allowedChannels.has(channel)) return;
-  const eventId = body.event_id ?? event.ts;
-  if (!claimEvent(eventId)) return;
-
+  if (allowedChannels.size > 0 && !allowedChannels.has(channel)) {
+    log("warn", `slack_${kind}_rejected`, { ...common, reason: "channel_not_allowlisted" });
+    return;
+  }
+  if (!claimEvent(eventId)) {
+    log("debug", "slack_event_duplicate", common);
+    return;
+  }
   const request = text.replace(new RegExp(`<@${botUserId}>`, "g"), "").trim();
   if (!request) {
-    await say({ channel, thread_ts: threadTs, text: "Tell me what you want Codex to do." });
+    await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "Tell me what you want Codex to do." });
     return;
   }
   const key = `${channel}:${threadTs}`;
   if (threadLocks.has(key)) {
-    await say({ channel, thread_ts: threadTs, text: "Codex is already working on this thread. Send another message when it finishes." });
+    log("warn", "codex_turn_rejected", { ...common, reason: "thread_busy" });
+    await slack.client.chat.postMessage({ channel, thread_ts: threadTs, text: "Codex is already working on this thread. Send another message when it finishes." });
     return;
   }
   threadLocks.add(key);
-  await say({ channel, thread_ts: threadTs, text: `Working in \`${workdir}\`…` });
-  void runTurn(key, channel, threadTs, event.ts, request).catch(async (error: unknown) => {
-    logger.error(error);
-    const message = error instanceof Error ? error.message : String(error);
-    try {
-      await client.chat.postMessage({ channel, thread_ts: threadTs, text: `Codex failed: ${message.slice(0, 2500)}` });
-    } catch (slackError) {
-      logger.error(slackError);
-    }
-  }).finally(() => threadLocks.delete(key));
+  const requestId = randomUUID();
+  const controller = new AbortController();
+  activeRuns.set(key, { requestId, controller });
+  void runTurn({
+    key,
+    channel,
+    threadTs,
+    eventTs,
+    userId,
+    teamId,
+    requestId,
+    request,
+    controller,
+  }).catch((error: unknown) => {
+    log("error", "codex_worker_failed", { request_id: requestId, ...safeErrorFields(error) });
+  }).finally(() => {
+    threadLocks.delete(key);
+    activeRuns.delete(key);
+  });
+}
+
+slack.event("app_mention", async ({ event, body }) => {
+  if (!event.user) return;
+  await handleUserMessage({
+    eventId: body.event_id ?? event.ts,
+    eventTs: event.ts,
+    channel: event.channel,
+    threadTs: event.thread_ts ?? event.ts,
+    userId: event.user,
+    teamId: body.team_id,
+    text: event.text,
+    kind: "mention",
+  });
+});
+
+slack.event("message", async ({ event, body }) => {
+  if (event.channel_type !== "im" || ("subtype" in event && event.subtype) || ("bot_id" in event && event.bot_id) || !event.user || !event.text) return;
+  await handleUserMessage({
+    eventId: body.event_id ?? event.ts,
+    eventTs: event.ts,
+    channel: event.channel,
+    threadTs: event.thread_ts ?? event.ts,
+    userId: event.user,
+    teamId: body.team_id,
+    text: event.text,
+    kind: "direct_message",
+  });
+});
+
+slack.event("agent_session_stopped", async ({ event }) => {
+  const stopped = event as unknown as { channel: string; thread_ts: string; user: string };
+  const key = `${stopped.channel}:${stopped.thread_ts}`;
+  const active = activeRuns.get(key);
+  if (!active) {
+    log("warn", "slack_stop_requested_without_active_run", {
+      channel_id: stopped.channel,
+      thread_ts: stopped.thread_ts,
+      user_id: stopped.user,
+    });
+    return;
+  }
+  active.controller.abort();
+  log("info", "slack_stop_requested", {
+    request_id: active.requestId,
+    channel_id: stopped.channel,
+    thread_ts: stopped.thread_ts,
+    user_id: stopped.user,
+  });
 });
 
 await loadThreadMap();
-if (process.env.CODEX_WORKDIR && !process.env.CODEX_WORKDIR.startsWith("/")) {
-  console.warn("CODEX_WORKDIR is relative; it resolves from the project root.");
-}
+await pruneOldLogs();
+setInterval(() => {
+  void pruneOldLogs().catch((error: unknown) => log("warn", "log_retention_cleanup_failed", safeErrorFields(error)));
+}, 24 * 60 * 60 * 1000).unref();
 const auth = await slack.client.auth.test();
 botUserId = auth.user_id;
-console.log(`Slack Codex bridge connected as ${botUserId}; working directory: ${workdir}`);
+log("info", "bridge_started", {
+  bot_user_id: botUserId,
+  workdir,
+  log_dir: getLogDir(),
+  node_version: process.version,
+  log_retention_days: Number(process.env.LOG_RETENTION_DAYS ?? "14"),
+});
 await slack.start();

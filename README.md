@@ -2,6 +2,8 @@
 
 用 Slack 控制本机 Codex CLI 的 Socket Mode bridge。使用 OpenAI 官方 Codex TypeScript SDK 管理 Codex 会话，Slack 侧使用官方 Bolt for JavaScript。每个 Slack 线程映射到一个可恢复的 Codex thread；服务重启后映射保存在本地 `state/threads.json`。
 
+Codex 运行期间会通过 Slack 原生 streaming API 更新同一条回复：工具调用以 task card 时间线显示，最终回复使用 Slack 的标准 Markdown 渲染。Slack 的 `markdown_text` API 字段会在服务端转换和渲染 Markdown；本项目不另加 mrkdwn 转换依赖。任务期间的 Slack Agent Session 提供原生 Stop 按钮。
+
 ## 需求
 
 - Node.js 20+
@@ -31,9 +33,11 @@ npm start
 1. 在 [Slack API](https://api.slack.com/apps) 用 **Your App Manifest** 创建 App，粘贴本项目的 `slack-app-manifest.json`。
 2. 在 **Basic Information → App-Level Tokens** 创建带 `connections:write` scope 的 token，填入 `SLACK_APP_TOKEN`。
 3. 安装 App 到 Workspace，将 Bot Token 填入 `SLACK_BOT_TOKEN`。
-4. 邀请 Bot 到使用频道。在 `.env` 中设置 `SLACK_ALLOWED_USER_IDS` 为自己的 Slack member ID。可用 `SLACK_ALLOWED_CHANNEL_IDS` 限定频道。
+4. Manifest 已声明 Agent View、Socket Mode 和需要的 Bot Events。邀请 Bot 到使用频道，并设置 `.env` 中的 `SLACK_ALLOWED_USER_IDS`；可用 `SLACK_ALLOWED_CHANNEL_IDS` 限定频道。
 
-在 Slack 中 `@mention` Bot 开始任务；在同一 thread 继续 `@mention` 会恢复该 Codex 会话。
+如果是更新已有 App，保存 manifest 后重新安装到 Workspace，以应用新增的 Bot scopes。
+
+在频道中 `@mention` Bot 开始任务；同一 thread 中再次 mention 会恢复该 Codex 会话。也可以在 Bot 的 Messages/DM 页面直接发消息。任务运行时可点击 Slack 原生 Stop 按钮中止 Codex。
 
 ## 配置
 
@@ -42,13 +46,19 @@ npm start
 | `SLACK_BOT_TOKEN` | 是 | — | Slack Bot Token |
 | `SLACK_APP_TOKEN` | 是 | — | Socket Mode App-Level Token |
 | `SLACK_ALLOWED_USER_IDS` | 是 | — | 可运行 Codex 的 Slack 用户 ID，逗号分隔 |
-| `SLACK_ALLOWED_CHANNEL_IDS` | 否 | 任意可访问频道 | Slack Channel ID 白名单，逗号分隔 |
+| `SLACK_ALLOWED_CHANNEL_IDS` | 否 | 任意可访问频道 | Slack Channel ID 白名单（包括需要启用的 DM conversation ID），逗号分隔 |
 | `CODEX_WORKDIR` | 否 | 项目根目录 | Codex 工作目录 |
 | `CODEX_TIMEOUT_SECONDS` | 否 | `1800` | 单轮最大运行秒数 |
 | `SLACK_MAX_THREAD_MESSAGES` | 否 | `20` | 首次映射线程时读取的上下文条数 |
 | `STATE_DIR` | 否 | `./state` | Slack thread 到 Codex thread 的本地映射目录 |
+| `LOG_DIR` | 否 | `./logs` | 结构化 JSONL 日志目录 |
+| `LOG_RETENTION_DAYS` | 否 | `14` | 日志保留天数 |
 
 不要把 `.env` 或 `state/` 提交到 Git。Bot token 可发 Slack 消息，授权用户可以让本机 Codex 在 `CODEX_WORKDIR` 中读写和执行操作；只把可信用户加入 allowlist。
+
+## 日志和隐私
+
+结构化 JSON Lines 日志按天写入 `logs/bridge-YYYY-MM-DD.jsonl`，默认保留 14 天。日志包含事件时间、级别、关联 request ID、Slack thread/channel/user ID、Codex thread ID、工具类型和状态、退出码、token 用量、耗时及错误类别，**不记录 Slack 消息、prompt、Codex 回复、工具参数或工具输出**。工具活动仅通过 Slack task cards 展示，不会写入本地日志。
 
 ## 参考实现
 

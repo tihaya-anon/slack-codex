@@ -5,6 +5,24 @@
     "background_color": "#18233a"
   },
   "features": {
+    "agent_view": {
+      "agent_description": "Runs Codex locally in an authorized project directory and streams tool activity and replies.",
+      "suggested_prompts": [
+        {
+          "title": "Inspect this project",
+          "message": "Summarize the project structure and identify its main components."
+        },
+        {
+          "title": "Fix an issue",
+          "message": "Help me investigate and fix this issue in the configured project."
+        }
+      ]
+    },
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
     "bot_user": {
       "display_name": "codex",
       "always_online": false
@@ -14,15 +32,17 @@
     "scopes": {
       "bot": [
         "app_mentions:read",
+        "assistant:write",
         "chat:write",
         "channels:history",
-        "groups:history"
+        "groups:history",
+        "im:history"
       ]
     }
   },
   "settings": {
     "event_subscriptions": {
-      "bot_events": ["app_mention"]
+      "bot_events": ["app_mention", "message.im", "agent_session_stopped"]
     },
     "org_deploy_enabled": false,
     "socket_mode_enabled": true,
