@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 type LogFields = Record<string, string | number | boolean | null | undefined>;
+const levelWeight: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
+const consoleMinLevel: LogLevel = "info";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const logDir = process.env.LOG_DIR ? path.resolve(projectRoot, process.env.LOG_DIR) : path.join(projectRoot, "logs");
@@ -31,9 +33,12 @@ export function log(level: LogLevel, event: string, fields: LogFields = {}): voi
     ...Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)),
   };
   const line = `${JSON.stringify(record)}\n`;
-  const output = level === "error" ? process.stderr : process.stdout;
-  output.write(line);
+  if (levelWeight[level] >= levelWeight[consoleMinLevel]) {
+    const output = level === "error" ? process.stderr : process.stdout;
+    output.write(line);
+  }
 
+  // The file log intentionally keeps debug records even when console output is quieter.
   const filePath = path.join(logDir, `bridge-${dayStamp(now)}.jsonl`);
   fileQueue = fileQueue
     .then(async () => {

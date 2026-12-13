@@ -71,7 +71,7 @@ GitHub Actions 在推送 `v*` 格式的 tag（例如 `v0.1.1`）时构建并创�
 
 ## 日志和隐私
 
-结构化 JSON Lines 日志按天写入 `logs/bridge-YYYY-MM-DD.jsonl`，默认保留 14 天。日志包含事件时间、级别、关联 request ID、Slack thread/channel/user ID、Codex thread ID、有效审批/沙箱设置、工具类型和状态、退出码、token 用量、耗时及错误类别，**不记录 Slack 消息、prompt、Codex 回复、工具参数或工具输出**。Slack 的折叠 task card 会附带 Codex session ID、最终回复摘录、上下文窗口和 thread token 用量，以及 app-server 返回时的账户用量/花费额度。Codex app-server 不提供单轮美元成本，因此不会显示估算值。工具活动仅通过 Slack task cards 展示，不会写入本地日志。
+结构化 JSON Lines 日志按天写入 `logs/bridge-YYYY-MM-DD.jsonl`，默认保留 14 天。Console 输出 `info` 及以上级别，文件日志保留 `debug` 及以上级别。日志包含事件时间、级别、Slack Codex 版本、关联 request ID、Slack thread/channel/user ID、Codex thread ID、有效审批/沙箱设置、工具类型和状态、退出码、token 用量、耗时及错误类别，**不记录 Slack 消息、prompt、Codex 回复、工具参数或工具输出**。Slack 的折叠 task card 会附带 Codex session ID、最终回复摘录、上下文窗口和 thread token 用量，以及 app-server 返回时的账户用量/花费额度。Codex app-server 不提供单轮美元成本，因此不会显示估算值。工具活动仅通过 Slack task cards 展示，不会写入本地日志。
 
 ## 参考实现
 

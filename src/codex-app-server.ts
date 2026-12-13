@@ -46,7 +46,7 @@ export class CodexAppServer {
   private serverRequestHandler: ((message: AppServerMessage) => Promise<unknown>) | undefined;
   private readonly ready: Promise<void>;
 
-  constructor(cwd: string) {
+  constructor(cwd: string, private readonly clientVersion = "unknown") {
     this.child = spawn("codex", ["app-server", "--listen", "stdio://"], {
       cwd,
       env: process.env,
@@ -79,7 +79,7 @@ export class CodexAppServer {
   async initialize(): Promise<void> {
     await this.ready;
     await this.request("initialize", {
-      clientInfo: { name: "slack-codex", title: "Slack Codex", version: "0.1.0" },
+      clientInfo: { name: "slack-codex", title: "Slack Codex", version: this.clientVersion },
       capabilities: { experimentalApi: true, requiredHumanApproval: true, requestAttestation: false },
     });
     this.notify("initialized", {});

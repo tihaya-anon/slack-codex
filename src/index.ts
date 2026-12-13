@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 import { flushLogs, getLogDir, log, pruneOldLogs } from "./logger.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const packageMetadata = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) as { version?: string };
+const slackCodexVersion = packageMetadata.version ?? "unknown";
 const workdir = process.env.CODEX_WORKDIR ? path.resolve(root, process.env.CODEX_WORKDIR) : root;
 const timeoutMs = Number(process.env.CODEX_TIMEOUT_SECONDS ?? "1800") * 1000;
 const maxMessages = Math.max(1, Math.min(Number(process.env.SLACK_MAX_THREAD_MESSAGES ?? "20"), 100));
@@ -35,6 +37,7 @@ if (!smokeTest && (!botToken || !appToken)) throw new Error("Set SLACK_BOT_TOKEN
 const configuredBotToken = botToken ?? "xoxb-smoke-test";
 const configuredAppToken = appToken ?? "xapp-smoke-test";
 log("info", "bridge_initializing", {
+  slack_codex_version: slackCodexVersion,
   workdir,
   log_dir: getLogDir(),
   user_allowlist_enabled: allowedUsers.size > 0,
@@ -165,7 +168,7 @@ async function hydrateSavedThreadTitles(): Promise<void> {
   const missing = Object.entries(threadMap).filter(([key]) => !threadTitles[key]);
   const ids = [...new Set(missing.map(([, id]) => id))].slice(0, 100);
   if (ids.length === 0) return;
-  const appServer = new CodexAppServer(workdir);
+  const appServer = new CodexAppServer(workdir, slackCodexVersion);
   try {
     await appServer.initialize();
     const result = await appServer.request("thread/list", {
@@ -916,7 +919,7 @@ async function runTurn(args: {
     }
     const context = savedId ? "" : await threadContext(channel, threadTs, eventTs);
     const prompt = `${context}Latest request:\n${request}`;
-    appServer = new CodexAppServer(workdir);
+    appServer = new CodexAppServer(workdir, slackCodexVersion);
     appServer.setServerRequestHandler((message) => handleCodexApprovalRequest({
       appServer: appServer!,
       requestId,
@@ -1245,6 +1248,7 @@ slack = new App({
   clientOptions: slackClientOptions,
 });
 log("info", "bridge_started", {
+  slack_codex_version: slackCodexVersion,
   bot_user_id: botUserId,
   workdir,
   log_dir: getLogDir(),
