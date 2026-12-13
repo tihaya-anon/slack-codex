@@ -1,7 +1,7 @@
 import { App, LogLevel } from "@slack/bolt";
 import { WebClient } from "@slack/web-api";
 import HttpsProxyAgent from "https-proxy-agent";
-import { Codex, type Thread, type ThreadItem } from "@openai/codex-sdk";
+import { CodexAppServer, type AppServerMessage, type JsonRpcId } from "./codex-app-server.js";
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -40,10 +40,19 @@ const slackClientOptions = {
 };
 const slackApi = new WebClient(botToken, slackClientOptions);
 let slack: App;
-const codex = new Codex();
 const threadLocks = new Set<string>();
 const seenEvents = new Map<string, number>();
 const activeRuns = new Map<string, { requestId: string; controller: AbortController }>();
+const pendingApprovals = new Map<string, {
+  appServer: CodexAppServer;
+  rpcId: JsonRpcId;
+  channel: string;
+  messageTs: string;
+  requesterId: string;
+  timer: NodeJS.Timeout;
+  makeResult: (decision: "accept" | "decline") => unknown;
+  complete: (result: unknown) => void;
+}>();
 let botUserId: string | undefined;
 let threadMap: Record<string, string> = {};
 
@@ -83,7 +92,7 @@ function claimEvent(id: string): boolean {
   return true;
 }
 
-function safeErrorFields(error: unknown): { error_type: string; error_code?: string } {
+function safeErrorFields(error: unknown): { error_type: string; error_code?: string; error_operation?: string } {
   if (typeof error !== "object" || error === null) {
     return { error_type: typeof error };
   }
@@ -93,6 +102,7 @@ function safeErrorFields(error: unknown): { error_type: string; error_code?: str
     data?: { error?: unknown };
     original?: { code?: unknown };
     cause?: { code?: unknown };
+    operation?: unknown;
   };
   const errorCode = typeof candidate.code === "string" || typeof candidate.code === "number"
     ? String(candidate.code)
@@ -104,56 +114,66 @@ function safeErrorFields(error: unknown): { error_type: string; error_code?: str
   return {
     error_type: typeof candidate.name === "string" ? candidate.name : "Error",
     error_code: errorCode,
+    error_operation: typeof candidate.operation === "string" ? candidate.operation : undefined,
   };
 }
 
 function claimTaskStatus(status: string): TaskChunk["status"] {
-  if (status === "failed" || status === "error") return "error";
+  if (status === "failed" || status === "error" || status === "declined") return "error";
   if (status === "completed" || status === "complete") return "complete";
   return "in_progress";
 }
 
-function taskFromItem(item: ThreadItem, requestId: string): TaskChunk | undefined {
+type CodexItem = Record<string, any> & { id: string; type: string };
+
+function taskFromItem(item: CodexItem, requestId: string): TaskChunk | undefined {
   const id = `${requestId}:${item.id}`;
   switch (item.type) {
-    case "command_execution": {
-      const shortCommand = item.command.replace(/\s+/g, " ").slice(0, 150);
+    case "command_execution":
+    case "commandExecution": {
+      const command = String(item.command ?? "Command");
+      const shortCommand = command.replace(/\s+/g, " ").slice(0, 150);
       return {
         type: "task_update",
         id,
         title: `Command: ${shortCommand}`,
-        status: claimTaskStatus(item.status),
-        details: item.command.slice(0, 2500),
-        output: item.aggregated_output?.slice(-1500),
+        status: claimTaskStatus(String(item.status ?? "inProgress")),
+        details: command.slice(0, 2500),
+        output: String(item.aggregated_output ?? item.aggregatedOutput ?? "").slice(-1500) || undefined,
       };
     }
-    case "file_change": {
-      const details = item.changes.map((change) => `${change.kind}: ${change.path}`).join("\n").slice(0, 2500);
+    case "file_change":
+    case "fileChange": {
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const details = changes.map((change: any) => `${change.kind}: ${change.path}`).join("\n").slice(0, 2500);
       return {
         type: "task_update",
         id,
-        title: `File changes (${item.changes.length})`,
-        status: claimTaskStatus(item.status),
+        title: `File changes (${changes.length})`,
+        status: claimTaskStatus(String(item.status ?? "inProgress")),
         details,
       };
     }
     case "mcp_tool_call":
+    case "mcpToolCall":
       return {
         type: "task_update",
         id,
         title: `Tool: ${item.server}/${item.tool}`,
-        status: claimTaskStatus(item.status),
+        status: claimTaskStatus(String(item.status ?? "inProgress")),
         details: item.error?.message?.slice(0, 1000),
       };
     case "web_search":
-      return { type: "task_update", id, title: "Web search", status: "complete", details: item.query.slice(0, 1500) };
+    case "webSearch":
+      return { type: "task_update", id, title: "Web search", status: "complete", details: String(item.query ?? "").slice(0, 1500) };
     case "todo_list":
+    case "todoList":
       return {
         type: "task_update",
         id,
         title: "Plan",
-        status: item.items.every((todo) => todo.completed) ? "complete" : "in_progress",
-        details: item.items.map((todo) => `${todo.completed ? "✓" : "○"} ${todo.text}`).join("\n").slice(0, 2500),
+        status: Array.isArray(item.items) && item.items.every((todo: any) => todo.completed) ? "complete" : "in_progress",
+        details: (item.items ?? []).map((todo: any) => `${todo.completed ? "✓" : "○"} ${todo.text}`).join("\n").slice(0, 2500),
       };
     case "error":
       return { type: "task_update", id, title: "Codex reported an error", status: "error" };
@@ -233,7 +253,7 @@ class SlackRunStream {
     return stream;
   }
 
-  task(item: ThreadItem, eventType: "item.started" | "item.updated" | "item.completed"): void {
+  task(item: CodexItem, eventType: "item.started" | "item.updated" | "item.completed"): void {
     const task = taskFromItem(item, this.requestId);
     if (!task) return;
     const exists = this.taskUpdates.has(task.id);
@@ -242,9 +262,9 @@ class SlackRunStream {
       item_type: item.type,
       item_event: eventType,
       item_status: task.status,
-      ...(item.type === "file_change" ? { change_count: item.changes.length } : {}),
-      ...(item.type === "mcp_tool_call" ? { mcp_server: item.server, mcp_tool: item.tool } : {}),
-      ...(item.type === "command_execution" ? { exit_code: item.exit_code } : {}),
+      ...(["file_change", "fileChange"].includes(item.type) ? { change_count: item.changes?.length ?? 0 } : {}),
+      ...(["mcp_tool_call", "mcpToolCall"].includes(item.type) ? { mcp_server: item.server, mcp_tool: item.tool } : {}),
+      ...(["command_execution", "commandExecution"].includes(item.type) ? { exit_code: item.exit_code ?? item.exitCode } : {}),
     });
     if (!exists && this.toolTaskCount >= 45) {
       if (!this.overflowTaskIds.has(task.id)) {
@@ -435,6 +455,156 @@ async function threadContext(channel: string, threadTs: string, currentTs: strin
   return transcript ? `Slack thread context (oldest first):\n${transcript}\n\n` : "";
 }
 
+function approvalDisplayText(method: string, params: Record<string, unknown>): { title: string; detail: string } {
+  if (method === "item/commandExecution/requestApproval") {
+    const command = typeof params.command === "string" ? params.command : "Command details unavailable";
+    const cwd = typeof params.cwd === "string" ? params.cwd : workdir;
+    const reason = typeof params.reason === "string" ? params.reason : "Codex needs permission to run this command.";
+    return {
+      title: params.kind === "humanCommand" ? "Codex requests confirmation" : "Codex requests command approval",
+      detail: `${reason}\nWorking directory: \`${cwd.slice(0, 500)}\`\n\n\`\`\`\n${command.replace(/```/g, "'''").slice(0, 2500)}\n\`\`\``,
+    };
+  }
+  if (method === "item/fileChange/requestApproval") {
+    const reason = typeof params.reason === "string" ? params.reason : "Codex requests permission to apply file changes.";
+    return { title: "Codex requests file change approval", detail: `${reason}\nChange item: \`${String(params.itemId ?? "unknown")}\`` };
+  }
+  const reason = typeof params.reason === "string" ? params.reason : "Codex requests additional permissions.";
+  const permissions = params.permissions as { fileSystem?: { read?: unknown[]; write?: unknown[]; entries?: unknown[] } | null; network?: { enabled?: boolean | null } | null } | undefined;
+  const paths = [...(permissions?.fileSystem?.read ?? []), ...(permissions?.fileSystem?.write ?? []), ...(permissions?.fileSystem?.entries ?? [])]
+    .map((item) => typeof item === "string" ? item : JSON.stringify(item))
+    .slice(0, 20)
+    .map((item) => `• \`${item.slice(0, 300)}\``)
+    .join("\n");
+  return {
+    title: "Codex requests extra permissions",
+    detail: `${reason}${paths ? `\n${paths}` : ""}${permissions?.network?.enabled ? "\nNetwork access requested." : ""}`,
+  };
+}
+
+async function requestSlackApproval(args: {
+  appServer: CodexAppServer;
+  rpcId: JsonRpcId;
+  requesterId: string;
+  channel: string;
+  threadTs: string;
+  requestId: string;
+  method: string;
+  params: Record<string, unknown>;
+}): Promise<unknown> {
+  const { appServer, rpcId, requesterId, channel, threadTs, requestId, method, params } = args;
+  const approvalKey = randomUUID();
+  const display = approvalDisplayText(method, params);
+  const responseFor = (decision: "accept" | "decline"): unknown => {
+    if (method === "item/permissions/requestApproval") {
+      return decision === "accept"
+        ? { permissions: params.permissions ?? {}, scope: "turn" }
+        : { permissions: {}, scope: "turn" };
+    }
+    return { decision };
+  };
+
+  let messageTs: string;
+  try {
+    const message = await slack.client.chat.postMessage({
+      channel,
+      thread_ts: threadTs,
+      text: `${display.title} — approval required`,
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: `*${display.title}*\nRequested by <@${requesterId}>\n${display.detail}` } },
+        {
+          type: "actions",
+          block_id: `codex_approval_${approvalKey}`,
+          elements: [
+            { type: "button", action_id: "codex_approve_once", text: { type: "plain_text", text: "Approve once" }, style: "primary", value: approvalKey },
+            { type: "button", action_id: "codex_deny", text: { type: "plain_text", text: "Deny" }, style: "danger", value: approvalKey },
+          ],
+        },
+      ],
+    });
+    if (!message.ts) throw new Error("Slack approval message did not return a timestamp");
+    messageTs = message.ts;
+  } catch (error) {
+    log("error", "slack_approval_prompt_failed", { request_id: requestId, ...safeErrorFields(error) });
+    return responseFor("decline");
+  }
+
+  return await new Promise((complete) => {
+    const timer = setTimeout(() => {
+      const pending = pendingApprovals.get(approvalKey);
+      if (!pending) return;
+      pendingApprovals.delete(approvalKey);
+      pending.complete(pending.makeResult("decline"));
+      void slack.client.chat.update({
+        channel: pending.channel,
+        ts: pending.messageTs,
+        text: "Codex approval expired; request denied.",
+        blocks: [{ type: "section", text: { type: "mrkdwn", text: "Codex approval expired; request denied." } }],
+      }).catch((error: unknown) => log("warn", "slack_approval_update_failed", { request_id: requestId, ...safeErrorFields(error) }));
+      log("info", "codex_approval_resolved", { request_id: requestId, decision: "decline", reason: "expired" });
+    }, 5 * 60 * 1000);
+    timer.unref();
+    pendingApprovals.set(approvalKey, {
+      appServer,
+      rpcId,
+      channel,
+      messageTs,
+      requesterId,
+      timer,
+      makeResult: responseFor,
+      complete,
+    });
+    log("info", "codex_approval_requested", { request_id: requestId, method, channel_id: channel, thread_ts: threadTs });
+  });
+}
+
+async function handleCodexApprovalRequest(args: {
+  appServer: CodexAppServer;
+  requestId: string;
+  requesterId: string;
+  channel: string;
+  threadTs: string;
+  message: AppServerMessage;
+}): Promise<unknown> {
+  const { appServer, requestId, requesterId, channel, threadTs, message } = args;
+  if (!message.id || !message.method || !message.params) throw new Error("Malformed Codex approval request");
+  if (!["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"].includes(message.method)) {
+    log("warn", "codex_server_request_rejected", { request_id: requestId, reason: "unsupported_request_type" });
+    throw new Error("Unsupported Codex app-server request");
+  }
+  return requestSlackApproval({
+    appServer,
+    rpcId: message.id,
+    requesterId,
+    channel,
+    threadTs,
+    requestId,
+    method: message.method,
+    params: message.params,
+  });
+}
+
+async function resolveSlackApproval(approvalKey: string, userId: string, decision: "accept" | "decline"): Promise<void> {
+  const pending = pendingApprovals.get(approvalKey);
+  if (!pending) return;
+  if (userId !== pending.requesterId) {
+    log("warn", "slack_approval_rejected", { user_id: userId, reason: "not_requester" });
+    await slack.client.chat.postEphemeral({ channel: pending.channel, user: userId, text: "Only the person who started this Codex task can approve it." });
+    return;
+  }
+  pendingApprovals.delete(approvalKey);
+  clearTimeout(pending.timer);
+  pending.complete(pending.makeResult(decision));
+  const message = decision === "accept" ? "Approved once" : "Denied";
+  await slack.client.chat.update({
+    channel: pending.channel,
+    ts: pending.messageTs,
+    text: `Codex request ${message.toLowerCase()}.`,
+    blocks: [{ type: "section", text: { type: "mrkdwn", text: `*${message}* by <@${userId}>` } }],
+  });
+  log("info", "codex_approval_resolved", { decision, user_id: userId });
+}
+
 async function runTurn(args: {
   key: string;
   channel: string;
@@ -449,6 +619,9 @@ async function runTurn(args: {
   const startedAt = Date.now();
   const { key, channel, threadTs, eventTs, userId, teamId, requestId, request, controller } = args;
   let stream: SlackRunStream | undefined;
+  let appServer: CodexAppServer | undefined;
+  let codexThreadId: string | undefined;
+  let turnId: string | undefined;
   let timedOut = false;
   log("info", "codex_turn_start", { request_id: requestId, channel_id: channel, thread_ts: threadTs, user_id: userId });
   try {
@@ -456,63 +629,97 @@ async function runTurn(args: {
     const savedId = threadMap[key];
     const context = savedId ? "" : await threadContext(channel, threadTs, eventTs);
     const prompt = `${context}Latest request:\n${request}`;
-    const thread: Thread = savedId
-      ? codex.resumeThread(savedId, { workingDirectory: workdir, skipGitRepoCheck: true, sandboxMode: "workspace-write" })
-      : codex.startThread({ workingDirectory: workdir, skipGitRepoCheck: true, sandboxMode: "workspace-write" });
+    appServer = new CodexAppServer(workdir);
+    appServer.setServerRequestHandler((message) => handleCodexApprovalRequest({
+      appServer: appServer!,
+      requestId,
+      requesterId: userId,
+      channel,
+      threadTs,
+      message,
+    }));
+    await appServer.initialize();
+    log("info", "codex_app_server_initialized", { request_id: requestId });
+
+    const threadParams = {
+      cwd: workdir,
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: "workspace-write",
+    };
+    const threadResult = savedId
+      ? await appServer.request("thread/resume", { threadId: savedId, ...threadParams })
+      : await appServer.request("thread/start", threadParams);
+    codexThreadId = threadResult?.thread?.id;
+    if (typeof codexThreadId !== "string") throw new Error("Codex app-server did not return a thread ID");
+    threadMap[key] = codexThreadId;
+    await saveThreadMap();
+    log("info", savedId ? "codex_thread_resumed" : "codex_thread_started", {
+      request_id: requestId,
+      codex_thread_id: codexThreadId,
+    });
 
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
     }, timeoutMs);
+    const interruptTurn = (): void => {
+      if (!appServer || !codexThreadId || !turnId) return;
+      void appServer.request("turn/interrupt", { threadId: codexThreadId, turnId }).catch((error: unknown) => {
+        log("warn", "codex_interrupt_failed", { request_id: requestId, ...safeErrorFields(error) });
+      });
+    };
+    controller.signal.addEventListener("abort", interruptTurn, { once: true });
     try {
       let finalResponse = "";
-      const streamedText = new Map<string, string>();
-      const { events } = await thread.runStreamed(prompt, { signal: controller.signal });
-      for await (const event of events) {
-        if (event.type === "thread.started") {
-          threadMap[key] = event.thread_id;
-          await saveThreadMap();
-          log("info", "codex_thread_started", { request_id: requestId, codex_thread_id: event.thread_id });
-        } else if (event.type === "turn.started") {
-          log("debug", "codex_turn_started", { request_id: requestId });
-        } else if (event.type === "item.started" || event.type === "item.updated" || event.type === "item.completed") {
-          const item = event.item;
-          stream.task(item, event.type);
-          if (item.type === "agent_message") {
-            const previous = streamedText.get(item.id) ?? "";
-            if (item.text.startsWith(previous)) {
-              await stream.markdown(item.text.slice(previous.length));
-            } else if (previous.length === 0) {
-              await stream.markdown(item.text);
-            }
-            streamedText.set(item.id, item.text);
-            if (event.type === "item.completed") finalResponse = item.text;
-          }
-        } else if (event.type === "turn.completed") {
-          log("info", "codex_turn_completed", {
-            request_id: requestId,
-            elapsed_ms: Date.now() - startedAt,
-            input_tokens: event.usage.input_tokens,
-            cached_input_tokens: event.usage.cached_input_tokens,
-            output_tokens: event.usage.output_tokens,
-          });
-        } else if (event.type === "turn.failed") {
-          const failure = new Error("Codex turn failed");
-          (failure as Error & { code?: string }).code = "codex_turn_failed";
-          throw failure;
-        } else if (event.type === "error") {
-          log("error", "codex_stream_error", { request_id: requestId, error_code: "codex_stream_error" });
-          const failure = new Error("Codex stream error");
-          (failure as Error & { code?: string }).code = "codex_stream_error";
-          throw failure;
+      const startResult = await appServer.request("turn/start", {
+        threadId: codexThreadId,
+        input: [{ type: "text", text: prompt }],
+        approvalPolicy: "on-request",
+        approvalsReviewer: "user",
+      });
+      turnId = startResult?.turn?.id;
+      if (typeof turnId !== "string") throw new Error("Codex app-server did not return a turn ID");
+      log("info", "codex_turn_started", { request_id: requestId });
+      if (controller.signal.aborted) interruptTurn();
+
+      let outcome: "completed" | "failed" | "interrupted" = "completed";
+      for (;;) {
+        const message = await appServer.nextMessage();
+        const params = message.params ?? {};
+        if (message.method === "item/started" || message.method === "item/updated" || message.method === "item/completed") {
+          const item = params.item as CodexItem | undefined;
+          if (!item?.id || !item.type) continue;
+          const eventType = message.method === "item/started" ? "item.started" : message.method === "item/updated" ? "item.updated" : "item.completed";
+          stream.task(item, eventType);
+          if (item.type === "agentMessage" && message.method === "item/completed") finalResponse = String(item.text ?? "");
+        } else if (message.method === "item/agentMessage/delta") {
+          const delta = typeof params.delta === "string" ? params.delta : "";
+          finalResponse += delta;
+          await stream.markdown(delta);
+        } else if (message.method === "turn/completed") {
+          const turn = params.turn as { status?: string } | undefined;
+          outcome = turn?.status === "failed" ? "failed" : turn?.status === "interrupted" ? "interrupted" : "completed";
+          log("info", "codex_turn_completed", { request_id: requestId, elapsed_ms: Date.now() - startedAt, status: outcome });
+          break;
+        } else if (message.method === "error") {
+          outcome = "failed";
+          log("error", "codex_app_server_error", { request_id: requestId, error_code: "app_server_error" });
+          break;
         }
       }
-      // The streaming item normally contains all of the final answer; this is a fallback for SDKs
-      // that only emit the final agent_message as an item.completed event.
-      await stream.finish("complete", finalResponse);
-      log("info", "codex_turn_end", { request_id: requestId, elapsed_ms: Date.now() - startedAt, status: "complete" });
+      if (outcome === "completed") {
+        await stream.finish("complete", finalResponse);
+        log("info", "codex_turn_end", { request_id: requestId, elapsed_ms: Date.now() - startedAt, status: "complete" });
+      } else {
+        const status = outcome === "interrupted" || controller.signal.aborted ? "cancelled" : "codex_turn_failed";
+        const messageText = status === "cancelled" ? "Codex was stopped." : "Codex stopped with an error.";
+        await stream.finish("error", `${messageText} \`code: ${status}\` · request \`${requestId}\``);
+        log("warn", "codex_turn_end", { request_id: requestId, elapsed_ms: Date.now() - startedAt, status });
+      }
     } finally {
       clearTimeout(timer);
+      controller.signal.removeEventListener("abort", interruptTurn);
     }
   } catch (error) {
     log("error", "codex_turn_end", {
@@ -542,6 +749,14 @@ async function runTurn(args: {
         markdown_text: `${failureText} \`code: ${failureCode}\` · request \`${requestId}\``,
       });
     }
+  } finally {
+    for (const [approvalKey, pending] of pendingApprovals) {
+      if (pending.appServer !== appServer) continue;
+      pendingApprovals.delete(approvalKey);
+      clearTimeout(pending.timer);
+      pending.complete(pending.makeResult("decline"));
+    }
+    await appServer?.close();
   }
 }
 
@@ -680,6 +895,20 @@ slack.event("agent_session_stopped", async ({ event }) => {
     thread_ts: stopped.thread_ts,
     user_id: stopped.user,
   });
+});
+
+slack.action("codex_approve_once", async ({ ack, body, action }) => {
+  await ack();
+  if ("user" in body && body.user?.id && "value" in action && action.value) {
+    await resolveSlackApproval(action.value, body.user.id, "accept");
+  }
+});
+
+slack.action("codex_deny", async ({ ack, body, action }) => {
+  await ack();
+  if ("user" in body && body.user?.id && "value" in action && action.value) {
+    await resolveSlackApproval(action.value, body.user.id, "decline");
+  }
 });
 
 log("info", "state_load_started");

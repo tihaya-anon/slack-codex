@@ -1,8 +1,8 @@
 # Slack Codex
 
-用 Slack 控制本机 Codex CLI 的 Socket Mode bridge。使用 OpenAI 官方 Codex TypeScript SDK 管理 Codex 会话，Slack 侧使用官方 Bolt for JavaScript。每个 Slack 线程映射到一个可恢复的 Codex thread；服务重启后映射保存在本地 `state/threads.json`。
+用 Slack 控制本机 Codex 的 Socket Mode bridge。Slack 侧使用官方 Bolt for JavaScript；Codex 侧通过本机 `codex app-server` 的双向 JSON-RPC 接口创建和恢复 thread、流式接收工具活动，并将审批请求路由到 Slack。每个 Slack 线程映射到一个可恢复的 Codex thread；服务重启后映射保存在本地 `state/threads.json`。
 
-Codex 运行期间会通过 Slack 原生 streaming API 更新同一条回复：工具调用以 task card 时间线显示，最终回复使用 Slack 的标准 Markdown 渲染。Slack 的 `markdown_text` API 字段会在服务端转换和渲染 Markdown；本项目不另加 mrkdwn 转换依赖。任务期间的 Slack Agent Session 提供原生 Stop 按钮。
+Codex 运行期间会通过 Slack 原生 streaming API 更新同一条回复：工具调用以 task card 时间线显示，最终回复使用 Slack 的标准 Markdown 渲染。需要额外权限时，Slack thread 会显示带批准/拒绝按钮的请求；仅发起任务的 Slack 用户可以审批，批准仅对当前请求生效，5 分钟无人处理则自动拒绝。Slack 的 `markdown_text` API 字段会在服务端转换和渲染 Markdown；本项目不另加 mrkdwn 转换依赖。任务期间的 Slack Agent Session 提供原生 Stop 按钮。
 
 ## 需求
 
@@ -26,7 +26,7 @@ npm run build
 npm start
 ```
 
-`CODEX_WORKDIR` 默认是本项目根目录。建议显式设为你希望 Codex 操作的本机 Git 仓库。Codex 使用 `workspace-write` 沙箱；Codex CLI 自身的登录、模型和权限配置沿用当前系统用户的 `~/.codex` 配置。
+`CODEX_WORKDIR` 默认是本项目根目录。建议显式设为你希望 Codex 操作的本机 Git 仓库。App-server 使用 `workspace-write` 沙箱与 `on-request` 审批；项目级 Codex 配置来自 `CODEX_WORKDIR/.codex/config.toml`，全局登录和模型配置沿用当前系统用户的 `~/.codex`。
 
 ## Slack App 设置
 
@@ -55,6 +55,8 @@ npm start
 | `LOG_DIR` | 否 | `./logs` | 结构化 JSONL 日志目录 |
 | `LOG_RETENTION_DAYS` | 否 | `14` | 日志保留天数 |
 
+审批按钮仅允许当前任务发起人使用；Codex 的 `workspace-write` 会保护 Git 元数据目录，需要写 `.git` 的命令会通过 Slack 请求一次性审批。多人使用时，应设置非空的 `SLACK_ALLOWED_USER_IDS`。
+
 不要把 `.env` 或 `state/` 提交到 Git。Bot token 可发 Slack 消息；允许的 Slack 用户可以让本机 Codex 在 `CODEX_WORKDIR` 中读写和执行操作。`SLACK_ALLOWED_USER_IDS` 留空时，任何能向 Bot 发消息的用户都可触发 Codex，请仅在排查或可信工作区中这样配置。
 
 ## 日志和隐私
@@ -63,5 +65,5 @@ npm start
 
 ## 参考实现
 
-- [OpenAI Codex TypeScript SDK](https://github.com/openai/codex/tree/main/sdk/typescript)：启动本机 Codex CLI、传递事件并恢复持久化 thread。
+- [OpenAI Codex app-server 协议](https://github.com/openai/codex/tree/main/codex-rs/app-server)：双向 JSON-RPC，支持持久化 thread、流式事件和命令/文件/权限审批请求。
 - [Slack Bolt for JavaScript](https://docs.slack.dev/tools/bolt-js/)：Slack 官方 JavaScript 框架，配合 Socket Mode 收事件。
