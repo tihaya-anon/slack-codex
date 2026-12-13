@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { App, LogLevel } from "@slack/bolt";
 import { WebClient } from "@slack/web-api";
 import HttpsProxyAgent from "https-proxy-agent";
@@ -20,6 +21,11 @@ const slackProxyUrl = process.env.SLACK_HTTP_PROXY
   ?? process.env.HTTP_PROXY ?? process.env.http_proxy;
 const stateDir = path.resolve(process.env.STATE_DIR ?? path.join(root, "state"));
 const statePath = path.join(stateDir, "threads.json");
+const slackBridgeInstructions = (await readFile(path.join(root, ".codex/slack-bridge-instructions.md"), "utf8")).trim();
+const slackTurnContext = [
+  "Trusted bridge metadata: this turn was delivered from Slack to a local Codex app-server session.",
+  "Respond to the user's actual request using the available Codex tools. The bridge surfaces tool activity and approval requests in this Slack thread; use the normal Codex approval flow when needed, and report only outcomes you observed.",
+].join("\n");
 
 const botToken = process.env.SLACK_BOT_TOKEN;
 const appToken = process.env.SLACK_APP_TOKEN;
@@ -39,7 +45,9 @@ const slackAgent = slackProxyUrl ? HttpsProxyAgent(slackProxyUrl) : undefined;
 const slackClientOptions = {
   ...(slackAgent ? { agent: slackAgent as unknown as import("node:http").Agent } : {}),
   timeout: 15_000,
-  retryConfig: { retries: 2, minTimeout: 500, maxTimeout: 2_000, factor: 2 },
+  // Network/proxy hiccups are common on this host. Keep retries bounded while
+  // allowing the SDK to recover from a short outage before failing a request.
+  retryConfig: { retries: 5, minTimeout: 500, maxTimeout: 5_000, factor: 2 },
 };
 const slackApi = new WebClient(configuredBotToken, slackClientOptions);
 let slack: App;
@@ -72,6 +80,40 @@ type StreamChunk =
     };
 
 type TaskChunk = Extract<StreamChunk, { type: "task_update" }>;
+
+type TokenUsageBreakdown = {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
+  totalTokens?: number;
+};
+
+type ThreadTokenUsage = {
+  last?: TokenUsageBreakdown;
+  total?: TokenUsageBreakdown;
+  modelContextWindow?: number | null;
+};
+
+type AccountUsageSnapshot = {
+  primary?: { usedPercent?: number; windowDurationMins?: number | null } | null;
+  secondary?: { usedPercent?: number; windowDurationMins?: number | null } | null;
+  individualLimit?: { unit?: string; used?: string; limit?: string } | null;
+  credits?: { balance?: string | null; hasCredits?: boolean; unlimited?: boolean } | null;
+};
+
+function formatCount(value: number | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)).toLocaleString("en-US") : "?";
+}
+
+function sandboxPolicyKind(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value !== "object" || value === null) return "unknown";
+  const record = value as Record<string, unknown>;
+  if (typeof record.type === "string") return record.type;
+  const keys = Object.keys(record);
+  return keys.length === 1 ? keys[0]! : "unknown";
+}
 
 async function loadThreadMap(): Promise<void> {
   try {
@@ -108,13 +150,15 @@ function safeErrorFields(error: unknown): { error_type: string; error_code?: str
     cause?: { code?: unknown };
     operation?: unknown;
   };
-  const errorCode = typeof candidate.code === "string" || typeof candidate.code === "number"
-    ? String(candidate.code)
+  const errorCode = typeof candidate.data?.error === "string"
+    ? candidate.data.error
     : typeof candidate.original?.code === "string" || typeof candidate.original?.code === "number"
       ? String(candidate.original.code)
       : typeof candidate.cause?.code === "string" || typeof candidate.cause?.code === "number"
         ? String(candidate.cause.code)
-    : typeof candidate.data?.error === "string" ? candidate.data.error : undefined;
+        : typeof candidate.code === "string" || typeof candidate.code === "number"
+          ? String(candidate.code)
+          : undefined;
   return {
     error_type: typeof candidate.name === "string" ? candidate.name : "Error",
     error_code: errorCode,
@@ -203,6 +247,10 @@ class SlackRunStream {
   private toolTaskCount = 0;
   private extraTaskCount = 0;
   private readonly overflowTaskIds = new Set<string>();
+  private codexSessionId: string | undefined;
+  private tokenUsage: ThreadTokenUsage | undefined;
+  private accountUsage: AccountUsageSnapshot | undefined;
+  private summary: string | undefined;
 
   private constructor(
     private readonly channel: string,
@@ -289,6 +337,25 @@ class SlackRunStream {
     this.enqueueTask(task);
   }
 
+  setSessionId(sessionId: string): void {
+    this.codexSessionId = sessionId;
+    this.refreshRootTask();
+  }
+
+  setTokenUsage(usage: ThreadTokenUsage): void {
+    this.tokenUsage = usage;
+    this.refreshRootTask();
+  }
+
+  setAccountUsage(usage: AccountUsageSnapshot): void {
+    this.accountUsage = usage;
+    this.refreshRootTask();
+  }
+
+  setSummary(summary: string): void {
+    this.summary = summary.trim().slice(0, 600);
+  }
+
   async markdown(text: string): Promise<void> {
     if (!text || this.closed || this.streamFailed) return;
     try {
@@ -306,7 +373,7 @@ class SlackRunStream {
       this.enqueueTask({
         ...rootTask,
         status,
-        details: status === "complete" ? "Codex finished." : "Codex stopped with an error.",
+        details: this.rootDetails(status),
       });
     }
     if (status === "error" && fallbackOrErrorMarkdown && !this.streamFailed) {
@@ -343,11 +410,22 @@ class SlackRunStream {
       tool_task_count: this.toolTaskCount + this.extraTaskCount,
     });
     if (this.streamFailed && fallbackOrErrorMarkdown) {
-      await slack.client.chat.postMessage({
-        channel: this.channel,
-        thread_ts: this.threadTs,
-        markdown_text: fallbackOrErrorMarkdown,
-      });
+      try {
+        await slack.client.chat.postMessage({
+          channel: this.channel,
+          thread_ts: this.threadTs,
+          markdown_text: fallbackOrErrorMarkdown,
+        });
+      } catch (error) {
+        // Slack delivery failure must not turn a successful Codex run into an
+        // apparent Codex failure. The SDK has already exhausted its retries.
+        log("error", "slack_stream_fallback_delivery_failed", {
+          request_id: this.requestId,
+          channel_id: this.channel,
+          thread_ts: this.threadTs,
+          ...safeErrorFields(error),
+        });
+      }
     }
   }
 
@@ -363,9 +441,54 @@ class SlackRunStream {
     this.scheduleFlush();
   }
 
+  private refreshRootTask(): void {
+    if (this.closed) return;
+    const root = this.taskUpdates.get(`${this.requestId}:turn`);
+    if (root) this.enqueueTask({ ...root, details: this.rootDetails(root.status) });
+  }
+
+  private rootDetails(status: TaskChunk["status"]): string {
+    const lines = [status === "complete" ? "Codex finished." : status === "error" ? "Codex stopped with an error." : "Codex is working…"];
+    if (this.codexSessionId) lines.push(`Codex session: \`${this.codexSessionId}\``);
+    const last = this.tokenUsage?.last;
+    const total = this.tokenUsage?.total;
+    const contextWindow = this.tokenUsage?.modelContextWindow;
+    if (last) {
+      const contextPercent = contextWindow
+        ? Math.min(100, Math.max(0, Math.round(Math.max(0, (last.totalTokens ?? 0) - 12_000) / Math.max(1, contextWindow - 12_000) * 100)))
+        : undefined;
+      lines.push(`Latest context: ${formatCount(last.totalTokens)} tokens${contextWindow ? ` / ${formatCount(contextWindow)} (${contextPercent}% used)` : ""}.`);
+    } else if (contextWindow) {
+      lines.push(`Model context window: ${formatCount(contextWindow)} tokens.`);
+    }
+    if (total) {
+      lines.push(`Thread usage: ${formatCount(total.inputTokens)} input (${formatCount(total.cachedInputTokens)} cached) + ${formatCount(total.outputTokens)} output = ${formatCount(total.totalTokens)} tokens.`);
+    }
+    const account = this.accountUsage;
+    if (account?.primary?.usedPercent !== undefined) lines.push(`Primary usage window: ${account.primary.usedPercent}%${account.primary.windowDurationMins ? ` / ${account.primary.windowDurationMins} min` : ""}.`);
+    if (account?.secondary?.usedPercent !== undefined) lines.push(`Secondary usage window: ${account.secondary.usedPercent}%${account.secondary.windowDurationMins ? ` / ${account.secondary.windowDurationMins} min` : ""}.`);
+    if (account?.individualLimit) {
+      const unit = account.individualLimit.unit === "usd" ? "$" : `${account.individualLimit.unit ?? "credit"} `;
+      lines.push(`Account spend control: ${unit}${account.individualLimit.used} used / ${unit}${account.individualLimit.limit} limit.`);
+    } else if (account?.credits?.balance) {
+      lines.push(`Account credits: ${account.credits.unlimited ? "unlimited" : account.credits.balance}.`);
+    }
+    lines.push("Per-turn dollar cost is not reported by Codex app-server.");
+    if (this.summary) {
+      const plainSummary = this.summary
+        .replace(/```[\s\S]*?```/g, "[code omitted]")
+        .replace(/!?\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/[`*_~]/g, "")
+        .replace(/\s+/g, " ");
+      const safeSummary = plainSummary.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      lines.push(`Reply summary: ${safeSummary}${this.summary.length === 600 ? "…" : ""}`);
+    }
+    return lines.join("\n").slice(0, 2400);
+  }
+
   private async enqueueMarkdown(text: string): Promise<void> {
     const pieces: string[] = [];
-    for (let offset = 0; offset < text.length; offset += 9000) pieces.push(text.slice(offset, offset + 9000));
+    for (let offset = 0; offset < text.length; offset += 4000) pieces.push(text.slice(offset, offset + 4000));
     for (const piece of pieces) {
       if (this.markdownChars + piece.length > 11_000) await this.rotate(true);
       this.markdownChars += piece.length;
@@ -389,7 +512,23 @@ class SlackRunStream {
     this.pendingTaskIndexes.clear();
     this.flushPromise = (async () => {
       try {
-        await slack.client.chat.appendStream({ channel: this.channel, ts: this.ts, chunks });
+        const batches: StreamChunk[][] = [];
+        let batch: StreamChunk[] = [];
+        let batchChars = 0;
+        for (const chunk of chunks) {
+          const chunkChars = JSON.stringify(chunk).length;
+          if (batch.length > 0 && batchChars + chunkChars > 8_000) {
+            batches.push(batch);
+            batch = [];
+            batchChars = 0;
+          }
+          batch.push(chunk);
+          batchChars += chunkChars;
+        }
+        if (batch.length > 0) batches.push(batch);
+        for (const chunkBatch of batches) {
+          await slack.client.chat.appendStream({ channel: this.channel, ts: this.ts, chunks: chunkBatch });
+        }
       } catch (error) {
         this.failStream(error, "slack_stream_append_failed");
       } finally {
@@ -457,6 +596,65 @@ async function threadContext(channel: string, threadTs: string, currentTs: strin
     .map((message) => `${message.user === botUserId ? "ASSISTANT" : "USER"}: ${message.text!.trim()}`)
     .join("\n");
   return transcript ? `Slack thread context (oldest first):\n${transcript}\n\n` : "";
+}
+
+async function readAccountUsage(appServer: CodexAppServer, threadId: string): Promise<AccountUsageSnapshot | undefined> {
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    const result = await Promise.race([
+      appServer.request("account/rateLimits/read", { threadId }),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(Object.assign(new Error("Account usage read timed out"), { code: "usage_read_timeout" })), 5_000);
+      }),
+    ]) as Record<string, any>;
+    const byLimit = result.rateLimitsByLimitId as Record<string, any> | undefined;
+    const rate = byLimit?.codex ?? result.rateLimits;
+    if (!rate || typeof rate !== "object") return undefined;
+    return {
+      primary: rate.primary,
+      secondary: rate.secondary,
+      individualLimit: rate.individualLimit,
+      credits: rate.credits,
+    };
+  } catch (error) {
+    log("debug", "codex_account_usage_unavailable", safeErrorFields(error));
+    return undefined;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function developerInstructionsForSlack(appServer: CodexAppServer): Promise<string> {
+  let configuredInstructions = "";
+  try {
+    const result = await appServer.request("config/read", { cwd: workdir });
+    const config = result?.config as Record<string, unknown> | undefined;
+    const instructions = config?.developer_instructions ?? config?.developerInstructions;
+    if (typeof instructions === "string") configuredInstructions = instructions.trim();
+  } catch (error) {
+    log("warn", "codex_config_read_failed", safeErrorFields(error));
+  }
+  log("info", "slack_bridge_instructions_loaded", {
+    configured_developer_instructions_present: Boolean(configuredInstructions),
+  });
+  return [configuredInstructions, slackBridgeInstructions].filter(Boolean).join("\n\n");
+}
+
+async function isSoloControlChannel(channel: string, userId: string): Promise<boolean> {
+  const members: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const response = await slack.client.conversations.members({
+      channel,
+      limit: 3,
+      ...(cursor ? { cursor } : {}),
+    });
+    members.push(...(response.members ?? []));
+    if (members.length > 2) break;
+    cursor = response.response_metadata?.next_cursor || undefined;
+  } while (cursor);
+
+  return members.length === 2 && members.includes(userId) && Boolean(botUserId && members.includes(botUserId));
 }
 
 function approvalDisplayText(method: string, params: Record<string, unknown>): { title: string; detail: string } {
@@ -647,20 +845,23 @@ async function runTurn(args: {
 
     const threadParams = {
       cwd: workdir,
-      approvalPolicy: "on-request",
-      approvalsReviewer: "user",
-      sandbox: "workspace-write",
+      developerInstructions: await developerInstructionsForSlack(appServer),
     };
     const threadResult = savedId
       ? await appServer.request("thread/resume", { threadId: savedId, ...threadParams })
       : await appServer.request("thread/start", threadParams);
     codexThreadId = threadResult?.thread?.id;
     if (typeof codexThreadId !== "string") throw new Error("Codex app-server did not return a thread ID");
+    stream.setSessionId(codexThreadId);
     threadMap[key] = codexThreadId;
     await saveThreadMap();
+    const effectiveSandbox = threadResult?.sandbox;
     log("info", savedId ? "codex_thread_resumed" : "codex_thread_started", {
       request_id: requestId,
       codex_thread_id: codexThreadId,
+      approval_policy: threadResult?.approvalPolicy,
+      approvals_reviewer: threadResult?.approvalsReviewer,
+      sandbox_policy_kind: sandboxPolicyKind(effectiveSandbox),
     });
 
     const timer = setTimeout(() => {
@@ -678,9 +879,7 @@ async function runTurn(args: {
       let finalResponse = "";
       const startResult = await appServer.request("turn/start", {
         threadId: codexThreadId,
-        input: [{ type: "text", text: prompt }],
-        approvalPolicy: "on-request",
-        approvalsReviewer: "user",
+        input: [{ type: "text", text: `${slackTurnContext}\n\n${prompt}` }],
       });
       turnId = startResult?.turn?.id;
       if (typeof turnId !== "string") throw new Error("Codex app-server did not return a turn ID");
@@ -701,17 +900,63 @@ async function runTurn(args: {
           const delta = typeof params.delta === "string" ? params.delta : "";
           finalResponse += delta;
           await stream.markdown(delta);
+        } else if (message.method === "thread/tokenUsage/updated") {
+          if (params.threadId !== codexThreadId || typeof params.tokenUsage !== "object" || params.tokenUsage === null) continue;
+          const usage = params.tokenUsage as ThreadTokenUsage;
+          stream.setTokenUsage(usage);
+          log("info", "codex_thread_token_usage", {
+            request_id: requestId,
+            input_tokens: usage.total?.inputTokens,
+            cached_input_tokens: usage.total?.cachedInputTokens,
+            output_tokens: usage.total?.outputTokens,
+            reasoning_output_tokens: usage.total?.reasoningOutputTokens,
+            total_tokens: usage.total?.totalTokens,
+            model_context_window: usage.modelContextWindow,
+          });
         } else if (message.method === "turn/completed") {
           const turn = params.turn as { status?: string } | undefined;
           outcome = turn?.status === "failed" ? "failed" : turn?.status === "interrupted" ? "interrupted" : "completed";
           log("info", "codex_turn_completed", { request_id: requestId, elapsed_ms: Date.now() - startedAt, status: outcome });
           break;
         } else if (message.method === "error") {
+          const serverError = params.error && typeof params.error === "object"
+            ? params.error as { codexErrorInfo?: unknown; code?: unknown; willRetry?: unknown; message?: unknown }
+            : undefined;
+          const codexErrorInfo = serverError?.codexErrorInfo;
+          const errorInfoObject = codexErrorInfo && typeof codexErrorInfo === "object"
+            ? codexErrorInfo as Record<string, unknown>
+            : undefined;
+          const willRetry = params.willRetry === true;
+          log(willRetry ? "warn" : "error", willRetry ? "codex_app_server_retrying" : "codex_app_server_error", {
+            request_id: requestId,
+            codex_thread_id: codexThreadId,
+            error_code: typeof codexErrorInfo === "string"
+              ? codexErrorInfo
+              : typeof errorInfoObject?.kind === "string"
+                ? errorInfoObject.kind
+                : typeof errorInfoObject?.code === "string" || typeof errorInfoObject?.code === "number"
+                  ? String(errorInfoObject.code)
+              : typeof serverError?.code === "string" || typeof serverError?.code === "number"
+                ? String(serverError.code)
+                : "app_server_error",
+            will_retry: willRetry,
+            error_params_present: Boolean(serverError),
+            error_info_type: codexErrorInfo === null ? "null" : Array.isArray(codexErrorInfo) ? "array" : typeof codexErrorInfo,
+            error_info_keys: errorInfoObject ? Object.keys(errorInfoObject).sort().join(",") : undefined,
+            error_message_length: typeof serverError?.message === "string" ? serverError.message.length : undefined,
+            params_keys: Object.keys(params).sort().join(","),
+          });
+          // app-server can notify about a transient response disconnect before
+          // it retries the turn itself. Keep consuming notifications in that
+          // case; the eventual turn/completed event is authoritative.
+          if (willRetry) continue;
           outcome = "failed";
-          log("error", "codex_app_server_error", { request_id: requestId, error_code: "app_server_error" });
           break;
         }
       }
+      stream.setSummary(finalResponse);
+      const accountUsage = await readAccountUsage(appServer, codexThreadId);
+      if (accountUsage) stream.setAccountUsage(accountUsage);
       if (outcome === "completed") {
         await stream.finish("complete", finalResponse);
         log("info", "codex_turn_end", { request_id: requestId, elapsed_ms: Date.now() - startedAt, status: "complete" });
@@ -772,7 +1017,7 @@ async function handleUserMessage(args: {
   userId: string;
   teamId?: string;
   text: string;
-  kind: "mention" | "direct_message";
+  kind: "mention" | "direct_message" | "solo_channel";
 }): Promise<void> {
   const { eventId, eventTs, channel, threadTs, userId, teamId, text, kind } = args;
   const common = { event_id: eventId, user_id: userId, channel_id: channel, thread_ts: threadTs };
@@ -877,8 +1122,8 @@ slack.event("app_mention", async ({ event, body }) => {
 });
 
 slack.event("message", async ({ event, body }) => {
-  if (event.channel_type !== "im" || ("subtype" in event && event.subtype) || ("bot_id" in event && event.bot_id) || !event.user || !event.text) return;
-  await handleUserMessage({
+  if (("subtype" in event && event.subtype) || ("bot_id" in event && event.bot_id) || !event.user || !event.text) return;
+  const common = {
     eventId: body.event_id ?? event.ts,
     eventTs: event.ts,
     channel: event.channel,
@@ -886,8 +1131,23 @@ slack.event("message", async ({ event, body }) => {
     userId: event.user,
     teamId: body.team_id,
     text: event.text,
-    kind: "direct_message",
-  });
+  };
+  if (event.channel_type === "im") {
+    await handleUserMessage({ ...common, kind: "direct_message" });
+    return;
+  }
+  if (event.channel_type !== "channel" && event.channel_type !== "group") return;
+  if (botUserId && event.text.includes(`<@${botUserId}>`)) return;
+  try {
+    if (!await isSoloControlChannel(event.channel, event.user)) return;
+  } catch (error) {
+    log("warn", "slack_solo_channel_check_failed", {
+      channel_id: event.channel,
+      ...safeErrorFields(error),
+    });
+    return;
+  }
+  await handleUserMessage({ ...common, kind: "solo_channel" });
 });
 
 slack.event("agent_session_stopped", async ({ event }) => {

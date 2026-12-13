@@ -1,8 +1,11 @@
 {
   "name": "slack-codex",
   "version": "0.1.0",
-  "private": true,
+  "description": "Control a local Codex CLI from Slack threads",
   "type": "module",
+  "bin": { "slack-codex": "dist/index.js" },
+  "files": ["dist", ".codex/slack-bridge-instructions.md", "slack-app-manifest.json", "README.md"],
+  "publishConfig": { "access": "public" },
   "engines": { "node": ">=20" },
   "scripts": {
     "dev": "tsx src/index.ts",

@@ -12,6 +12,8 @@ Codex 运行期间会通过 Slack 原生 streaming API 更新同一条回复：�
 
 ## 安装和运行
 
+从 GitHub Releases 下载 `.tgz` 后，可运行 `npm install -g ./slack-codex-版本号.tgz` 安装命令。也可直接从 Release URL 安装。在运行目录准备 `.env`，配置 Slack token 和 Codex 工作目录。程序会从安装包中加载 bridge 指令。
+
 ```sh
 npm install
 cp .env.example .env
@@ -26,14 +28,18 @@ npm run build
 npm start
 ```
 
-`CODEX_WORKDIR` 默认是本项目根目录。建议显式设为你希望 Codex 操作的本机 Git 仓库。App-server 使用 `workspace-write` 沙箱与 `on-request` 审批；项目级 Codex 配置来自 `CODEX_WORKDIR/.codex/config.toml`，全局登录和模型配置沿用当前系统用户的 `~/.codex`。
+### 发布
+
+GitHub Actions 在推送 `v*` 格式的 tag（例如 `v0.1.1`）时构建并创建 GitHub Release，附上可安装的 `.tgz` 包。发布前更新 `package.json` 中的版本号，并推送对应 tag；无需 npm token。
+
+`CODEX_WORKDIR` 默认是本项目根目录。建议显式设为你希望 Codex 操作的本机 Git 仓库。App-server 根据 `CODEX_WORKDIR` 加载项目配置，不在 `thread/start` 或 `turn/start` 上覆盖审批/沙箱设置；日志会记录 app-server 返回的有效审批策略与沙箱类型。Bridge 将 `.codex/slack-bridge-instructions.md` 作为 developer instructions 注入每个 Codex thread，并保留从项目配置读取的 developer instructions。全局登录和模型配置沿用当前系统用户的 `~/.codex`。
 
 ## Slack App 设置
 
 1. 在 [Slack API](https://api.slack.com/apps) 用 **Your App Manifest** 创建 App，粘贴本项目的 `slack-app-manifest.json`。
 2. 在 **Basic Information → App-Level Tokens** 创建带 `connections:write` scope 的 token，填入 `SLACK_APP_TOKEN`。
 3. 安装 App 到 Workspace，将 Bot Token 填入 `SLACK_BOT_TOKEN`。
-4. Manifest 已声明 Agent View、Socket Mode 和需要的 Bot Events。邀请 Bot 到使用频道；可用 `SLACK_ALLOWED_USER_IDS` 限定用户，并可用 `SLACK_ALLOWED_CHANNEL_IDS` 限定频道。
+4. Manifest 已声明 Agent View、Socket Mode 和需要的 Bot Events。加入 `message.channels` / `message.groups` 与频道读取权限后，需要在 Slack App 设置中更新并重新安装应用，让新权限生效。邀请 Bot 到使用频道；当频道成员只有 Bot 和一位用户时，该用户可直接发消息，无需 @；多人频道仍需 @。可用 `SLACK_ALLOWED_USER_IDS` 限定用户，并可用 `SLACK_ALLOWED_CHANNEL_IDS` 限定频道。
 
 如果是更新已有 App，保存 manifest 后重新安装到 Workspace，以应用新增的 Bot scopes。
 
@@ -61,7 +67,7 @@ npm start
 
 ## 日志和隐私
 
-结构化 JSON Lines 日志按天写入 `logs/bridge-YYYY-MM-DD.jsonl`，默认保留 14 天。日志包含事件时间、级别、关联 request ID、Slack thread/channel/user ID、Codex thread ID、工具类型和状态、退出码、token 用量、耗时及错误类别，**不记录 Slack 消息、prompt、Codex 回复、工具参数或工具输出**。工具活动仅通过 Slack task cards 展示，不会写入本地日志。
+结构化 JSON Lines 日志按天写入 `logs/bridge-YYYY-MM-DD.jsonl`，默认保留 14 天。日志包含事件时间、级别、关联 request ID、Slack thread/channel/user ID、Codex thread ID、有效审批/沙箱设置、工具类型和状态、退出码、token 用量、耗时及错误类别，**不记录 Slack 消息、prompt、Codex 回复、工具参数或工具输出**。Slack 的折叠 task card 会附带 Codex session ID、最终回复摘录、上下文窗口和 thread token 用量，以及 app-server 返回时的账户用量/花费额度。Codex app-server 不提供单轮美元成本，因此不会显示估算值。工具活动仅通过 Slack task cards 展示，不会写入本地日志。
 
 ## 参考实现
 

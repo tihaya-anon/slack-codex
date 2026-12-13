@@ -34,7 +34,9 @@
         "app_mentions:read",
         "assistant:write",
         "chat:write",
+        "channels:read",
         "channels:history",
+        "groups:read",
         "groups:history",
         "im:history"
       ]
@@ -45,7 +47,7 @@
       "is_enabled": true
     },
     "event_subscriptions": {
-      "bot_events": ["app_mention", "message.im", "agent_session_stopped"]
+      "bot_events": ["app_mention", "message.im", "message.channels", "message.groups", "agent_session_stopped"]
     },
     "org_deploy_enabled": false,
     "socket_mode_enabled": true,
